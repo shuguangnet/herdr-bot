@@ -4,24 +4,31 @@ const state = {
   templates: [],
   approvals: [],
   messagesByRoom: new Map(),
+  activeNav: "chats", // "chats" | "contacts"
   activeRoomId: null,
+  activeContactKey: null, // "bot:<id>" | "group:<id>"
+  infoRemoveMode: false,
+  pickerMode: "create", // "create" | "add_members"
   terminalBotId: null,
   terminalTimer: null,
   activeApproval: null,
-  dispatches: new Map(), // roomId -> Map<botId, { botName, phase, detail }>
+  dispatches: new Map(),
   config: null,
   health: null,
+  wsConnectedOnce: false,
+  syncTimer: null,
   mentionState: { open: false, items: [], selectedIdx: 0, startPos: 0 },
   filterText: "",
+  pickerFilter: "",
 };
 
 const COLOR_BY_KIND = {
-  agy: "#6366f1",
-  opencode: "#10b981",
-  omp: "#14b8a6",
-  pi: "#0ea5e9",
-  codex: "#f59e0b",
-  claude: "#ec4899",
+  agy: "#576b95",
+  opencode: "#07c160",
+  omp: "#10aeff",
+  pi: "#2b90d9",
+  codex: "#fa9d3b",
+  claude: "#d97757",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -43,7 +50,7 @@ function showToast(text, isError = false) {
   el.className = `toast ${isError ? "error" : ""}`;
   el.textContent = text;
   $("toast-container").appendChild(el);
-  setTimeout(() => el.remove(), 3400);
+  setTimeout(() => el.remove(), 3200);
 }
 
 function escapeHtml(raw) {
@@ -78,11 +85,11 @@ function renderMarkdown(raw) {
   return text;
 }
 
-function formatTime(iso) {
+function formatShortTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 function botById(id) {
@@ -91,6 +98,33 @@ function botById(id) {
 
 function roomById(id) {
   return state.rooms.find((r) => r.id === id);
+}
+
+function botColor(botOrKind) {
+  const kind = typeof botOrKind === "string" ? botOrKind : botOrKind?.kind;
+  return COLOR_BY_KIND[kind] || "#576b95";
+}
+
+function botInitials(botOrKind) {
+  const kind = typeof botOrKind === "string" ? botOrKind : botOrKind?.kind;
+  return String(kind || "BT").slice(0, 2).toUpperCase();
+}
+
+function renderGroupGridAvatarHtml(memberIds, large = false) {
+  const members = (memberIds || []).map(botById).filter(Boolean).slice(0, 9);
+  const gridClass = members.length <= 4 ? "grid-4" : "grid-9";
+  const cells =
+    members.length > 0
+      ? members
+          .map(
+            (b) =>
+              `<div class="wx-mini-cell" style="background:${botColor(b)}">${escapeHtml(
+                botInitials(b)
+              )}</div>`
+          )
+          .join("")
+      : `<div class="wx-mini-cell" style="background:#07c160">群</div>`;
+  return `<div class="wx-group-grid-avatar ${gridClass} ${large ? "large" : ""}">${cells}</div>`;
 }
 
 async function bootstrap() {
@@ -109,6 +143,9 @@ async function loadConfigAndHealth() {
   state.config = cfg;
   state.health = health;
   renderSessionPill();
+  if (!$("modal-settings").classList.contains("hidden")) {
+    renderSettingsModalData();
+  }
 }
 
 async function loadTemplates() {
@@ -120,107 +157,290 @@ async function loadBotsAndRooms() {
   const [botsRes, roomsRes] = await Promise.all([api("/api/bots"), api("/api/rooms")]);
   state.bots = botsRes.bots || [];
   state.rooms = roomsRes.rooms || [];
-  renderSidebar();
+  renderSessionList();
+  renderContactsList();
   if (state.activeRoomId) {
     renderChatHeader();
+    if (!$("info-drawer").classList.contains("hidden")) {
+      renderInfoDrawer();
+    }
+  }
+  if (!$("modal-settings").classList.contains("hidden")) {
+    renderSettingsBotList();
   }
 }
 
 async function loadPendingApprovals() {
   const res = await api("/api/approvals?pending=true");
   state.approvals = res.approvals || [];
-  renderApprovalBell();
+  renderApprovalIndicators();
   if (state.approvals.length > 0 && !state.activeApproval) {
     openApprovalModal(state.approvals[0]);
   }
 }
 
 function renderSessionPill() {
-  const pill = $("session-pill");
-  const text = $("session-pill-text");
   if (!state.health) return;
-  pill.classList.toggle("warn", !state.health.ok);
+  const dot = $("session-pill-dot");
+  dot.className = `status-dot ${state.health.ok ? "idle" : "blocked"}`;
   const rtTag = state.health.runtime === "mock" ? " [MOCK]" : "";
-  text.textContent = `${state.health.session_target}${rtTag}`;
+  $("session-pill-text").textContent = `${state.health.session_target}${rtTag}`;
 }
 
-function renderSidebar() {
+/* ===== 左侧主导航切换（聊天 / 通讯录） ===== */
+function switchMainNav(nav) {
+  state.activeNav = nav;
+  $("nav-chats").classList.toggle("active", nav === "chats");
+  $("nav-contacts").classList.toggle("active", nav === "contacts");
+  $("chat-list-panel").classList.toggle("hidden", nav !== "chats");
+  $("contact-list-panel").classList.toggle("hidden", nav !== "contacts");
+  $("chat-panel").classList.toggle("hidden", nav !== "chats");
+  $("contact-detail-panel").classList.toggle("hidden", nav !== "contacts");
+  if (nav === "contacts") {
+    closeInfoDrawer();
+    renderContactsList();
+    renderContactDetail();
+  }
+}
+
+/* ===== 微信 PC 统一会话列表（群聊 + 私聊） ===== */
+function renderSessionList() {
+  const q = state.filterText.trim().toLowerCase();
+  const list = $("session-list");
+  list.innerHTML = "";
+
+  const filtered = state.rooms.filter((r) => {
+    if (!q) return true;
+    if (r.name.toLowerCase().includes(q)) return true;
+    if (r.kind === "dm") {
+      const b = botById(r.dm_bot_id);
+      return b && (b.id.toLowerCase().includes(q) || b.kind.toLowerCase().includes(q));
+    }
+    return false;
+  });
+
+  filtered.forEach((room) => {
+    const isDm = room.kind === "dm";
+    const bot = isDm ? botById(room.dm_bot_id) : null;
+    if (isDm && !bot) return;
+
+    const item = document.createElement("div");
+    item.className = `wx-session-item ${room.id === state.activeRoomId ? "active" : ""}`;
+    item.dataset.roomId = room.id;
+
+    const avatarHtml = isDm
+      ? `<div class="wx-avatar" style="background:${botColor(bot)}">
+           ${escapeHtml(botInitials(bot))}
+           <span class="status-dot ${bot.status}"></span>
+         </div>`
+      : renderGroupGridAvatarHtml(room.member_ids, false);
+
+    const preview =
+      room.last_message_preview ||
+      (isDm ? `@${bot.id} · ${bot.kind}` : `${room.member_ids.length} 位 Bot 成员`);
+    const timeStr = formatShortTime(room.last_message_at || room.updated_at);
+    const termBtn = isDm
+      ? `<button class="mini-term-btn" title="查看 ${escapeHtml(bot.display_name)} 实时终端">&gt;_</button>`
+      : "";
+
+    item.innerHTML = `
+      ${avatarHtml}
+      <div class="wx-session-body">
+        <div class="wx-session-top">
+          <span class="wx-session-name">${escapeHtml(room.name)}</span>
+          <span class="wx-session-time">${escapeHtml(timeStr)}</span>
+        </div>
+        <div class="wx-session-bottom">
+          <span class="wx-session-preview">${escapeHtml(preview)}</span>
+          ${termBtn}
+        </div>
+      </div>
+    `;
+
+    item.addEventListener("click", () => {
+      if (state.activeNav !== "chats") switchMainNav("chats");
+      selectRoom(room.id);
+    });
+    const tb = item.querySelector(".mini-term-btn");
+    if (tb) {
+      tb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openTerminalDrawer(bot.id);
+      });
+    }
+    list.appendChild(item);
+  });
+}
+
+/* ===== 微信 PC 通讯录视图 ===== */
+function renderContactsList() {
   const q = state.filterText.trim().toLowerCase();
   const groups = state.rooms.filter(
     (r) => r.kind === "group" && (!q || r.name.toLowerCase().includes(q))
   );
-  const dms = state.rooms.filter((r) => {
-    if (r.kind !== "dm") return false;
-    const bot = botById(r.dm_bot_id);
-    return (
+  const bots = state.bots.filter(
+    (b) =>
       !q ||
-      r.name.toLowerCase().includes(q) ||
-      (bot && (bot.id.toLowerCase().includes(q) || bot.kind.toLowerCase().includes(q)))
-    );
-  });
+      b.display_name.toLowerCase().includes(q) ||
+      b.id.toLowerCase().includes(q) ||
+      b.kind.toLowerCase().includes(q)
+  );
 
-  $("group-count").textContent = String(groups.length);
-  $("bot-count").textContent = String(dms.length);
+  $("contact-group-count").textContent = String(groups.length);
+  $("contact-bot-count").textContent = String(bots.length);
 
-  const groupList = $("group-list");
-  groupList.innerHTML = "";
-  groups.forEach((room) => {
-    const el = document.createElement("div");
-    el.className = `nav-item ${room.id === state.activeRoomId ? "active" : ""}`;
-    el.innerHTML = `
-      <div class="avatar group">#</div>
-      <div class="nav-item-body">
-        <div class="nav-item-top">
-          <span class="nav-item-name">${escapeHtml(room.name)}</span>
-          <span class="nav-item-sub">${room.member_ids.length}人</span>
-        </div>
-        <div class="nav-item-sub">${escapeHtml(room.last_message_preview || "点击进入群聊")}</div>
-      </div>
+  const gList = $("contact-group-list");
+  gList.innerHTML = "";
+  groups.forEach((g) => {
+    const key = `group:${g.id}`;
+    const row = document.createElement("div");
+    row.className = `wx-contact-row ${state.activeContactKey === key ? "active" : ""}`;
+    row.innerHTML = `
+      ${renderGroupGridAvatarHtml(g.member_ids, false)}
+      <div class="wx-contact-name">${escapeHtml(g.name)} (${g.member_ids.length})</div>
     `;
-    el.addEventListener("click", () => selectRoom(room.id));
-    groupList.appendChild(el);
-  });
-
-  const dmList = $("dm-list");
-  dmList.innerHTML = "";
-  dms.forEach((room) => {
-    const bot = botById(room.dm_bot_id);
-    if (!bot) return;
-    const color = COLOR_BY_KIND[bot.kind] || "#6366f1";
-    const initials = bot.kind.slice(0, 2).toUpperCase();
-    const el = document.createElement("div");
-    el.className = `nav-item ${room.id === state.activeRoomId ? "active" : ""}`;
-    el.innerHTML = `
-      <div class="avatar" style="background:${color}">
-        ${escapeHtml(initials)}
-        <span class="status-dot ${bot.status}"></span>
-      </div>
-      <div class="nav-item-body">
-        <div class="nav-item-top">
-          <span class="nav-item-name">${escapeHtml(bot.display_name)}</span>
-          <button class="mini-term-btn" title="查看 ${escapeHtml(bot.display_name)} 实时终端">&gt;_</button>
-        </div>
-        <div class="nav-item-sub">@${escapeHtml(bot.id)} · ${escapeHtml(bot.status)}</div>
-      </div>
-    `;
-    el.addEventListener("click", () => selectRoom(room.id));
-    el.querySelector(".mini-term-btn").addEventListener("click", (e) => {
-      e.stopPropagation();
-      openTerminalDrawer(bot.id);
+    row.addEventListener("click", () => {
+      state.activeContactKey = key;
+      renderContactsList();
+      renderContactDetail();
     });
-    dmList.appendChild(el);
+    gList.appendChild(row);
+  });
+
+  const bList = $("contact-bot-list");
+  bList.innerHTML = "";
+  bots.forEach((b) => {
+    const key = `bot:${b.id}`;
+    const row = document.createElement("div");
+    row.className = `wx-contact-row ${state.activeContactKey === key ? "active" : ""}`;
+    row.innerHTML = `
+      <div class="wx-avatar small" style="background:${botColor(b)}">
+        ${escapeHtml(botInitials(b))}
+        <span class="status-dot ${b.status}"></span>
+      </div>
+      <div class="wx-contact-name">${escapeHtml(b.display_name)}</div>
+    `;
+    row.addEventListener("click", () => {
+      state.activeContactKey = key;
+      renderContactsList();
+      renderContactDetail();
+    });
+    bList.appendChild(row);
   });
 }
 
+function renderContactDetail() {
+  const empty = $("contact-card-empty");
+  const box = $("contact-card-box");
+  if (!state.activeContactKey) {
+    empty.classList.remove("hidden");
+    box.classList.add("hidden");
+    return;
+  }
+
+  empty.classList.add("hidden");
+  box.classList.remove("hidden");
+
+  if (state.activeContactKey.startsWith("bot:")) {
+    const bot = botById(state.activeContactKey.slice(4));
+    if (!bot) {
+      state.activeContactKey = null;
+      return renderContactDetail();
+    }
+    box.innerHTML = `
+      <div class="wx-card-head">
+        <div class="wx-avatar large" style="background:${botColor(bot)}">${escapeHtml(botInitials(bot))}</div>
+        <div>
+          <div class="wx-card-title">${escapeHtml(bot.display_name)}</div>
+          <div class="wx-card-sub">微信号/ID：@${escapeHtml(bot.id)} · ${escapeHtml(bot.status)}</div>
+        </div>
+      </div>
+      <div class="wx-card-rows">
+        <div class="wx-card-row"><span>工具类型</span><span>${escapeHtml(bot.kind)}</span></div>
+        <div class="wx-card-row"><span>角色定位</span><span>${escapeHtml(bot.role)} · ${escapeHtml(bot.description || "—")}</span></div>
+        <div class="wx-card-row"><span>工作目录</span><span>${escapeHtml(bot.cwd)}</span></div>
+        <div class="wx-card-row"><span>Herdr 代理</span><span>${escapeHtml(bot.agent_name)} ${bot.pane_id ? `(${escapeHtml(bot.pane_id)})` : "(未启动)"}</span></div>
+      </div>
+      <div class="wx-card-actions">
+        <button id="card-btn-chat" class="btn btn-wx-primary">发消息</button>
+        <button id="card-btn-term" class="btn btn-wx-default">实时终端</button>
+        <button id="card-btn-start" class="btn btn-wx-default">启动</button>
+        <button id="card-btn-del" class="btn btn-danger">删除</button>
+      </div>
+    `;
+    box.querySelector("#card-btn-chat").addEventListener("click", async () => {
+      switchMainNav("chats");
+      await selectRoom(`dm-${bot.id}`);
+    });
+    box.querySelector("#card-btn-term").addEventListener("click", () => openTerminalDrawer(bot.id));
+    box.querySelector("#card-btn-start").addEventListener("click", async () => {
+      try {
+        showToast(`正在启动 @${bot.id}...`);
+        await api(`/api/bots/${encodeURIComponent(bot.id)}/start`, { method: "POST" });
+        await loadBotsAndRooms();
+        renderContactDetail();
+        showToast(`@${bot.id} 已就绪`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    box.querySelector("#card-btn-del").addEventListener("click", async () => {
+      if (!confirm(`确定删除 Bot "${bot.display_name}" (@${bot.id})？`)) return;
+      try {
+        await api(`/api/bots/${encodeURIComponent(bot.id)}`, { method: "DELETE" });
+        state.activeContactKey = null;
+        if (state.activeRoomId === `dm-${bot.id}`) state.activeRoomId = null;
+        await loadBotsAndRooms();
+        renderContactDetail();
+        showToast(`已删除 @${bot.id}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    return;
+  }
+
+  const group = roomById(state.activeContactKey.slice(6));
+  if (!group) {
+    state.activeContactKey = null;
+    return renderContactDetail();
+  }
+  box.innerHTML = `
+    <div class="wx-card-head">
+      ${renderGroupGridAvatarHtml(group.member_ids, true)}
+      <div>
+        <div class="wx-card-title">${escapeHtml(group.name)}</div>
+        <div class="wx-card-sub">群聊 · ${group.member_ids.length} 位 Bot 成员</div>
+      </div>
+    </div>
+    <div class="wx-card-rows">
+      <div class="wx-card-row"><span>群成员</span><span>${escapeHtml(group.member_ids.map((id) => `@${id}`).join("、") || "暂无")}</span></div>
+      <div class="wx-card-row"><span>工作目录</span><span>${escapeHtml(group.cwd)}</span></div>
+    </div>
+    <div class="wx-card-actions">
+      <button id="card-btn-enter-group" class="btn btn-wx-primary">发消息</button>
+    </div>
+  `;
+  box.querySelector("#card-btn-enter-group").addEventListener("click", async () => {
+    switchMainNav("chats");
+    await selectRoom(group.id);
+  });
+}
+
+/* ===== 选择聊天会话 ===== */
 async function selectRoom(roomId) {
   state.activeRoomId = roomId;
-  renderSidebar();
+  state.infoRemoveMode = false;
+  renderSessionList();
   renderChatHeader();
   renderDispatchBar();
-
-  const res = await api(`/api/rooms/${encodeURIComponent(roomId)}/messages?limit=150`);
-  state.messagesByRoom.set(roomId, res.messages || []);
+  // 立即渲染当前房间缓存（或清空旧房间 DOM），避免切房间瞬间残留上一个聊天的气泡
   renderMessages();
+  if (!$("info-drawer").classList.contains("hidden")) {
+    renderInfoDrawer();
+  }
+
+  await refreshRoomMessages(roomId, false);
 
   const room = roomById(roomId);
   if (room && room.kind === "dm" && room.dm_bot_id && !$("terminal-drawer").classList.contains("hidden")) {
@@ -231,45 +451,26 @@ async function selectRoom(roomId) {
 function renderChatHeader() {
   const room = roomById(state.activeRoomId);
   if (!room) return;
-  $("chat-title").textContent = room.name;
-  $("chat-kind-badge").textContent = room.kind === "dm" ? "1v1 单聊" : "群聊";
-  $("chat-subtitle").textContent =
-    room.kind === "dm"
-      ? `直接与 @${room.dm_bot_id} 对话 · 工作目录: ${room.cwd}`
-      : `${room.member_ids.length} 位 Bot 成员 · 工作目录: ${room.cwd}`;
+  const isGroup = room.kind === "group";
 
-  $("btn-manage-members").classList.toggle("hidden", room.kind !== "group");
-  $("btn-insert-all").classList.toggle("hidden", room.kind !== "group");
-  $("composer-hint").textContent =
-    room.kind === "dm"
-      ? "1v1 单聊模式：直接发送即路由给该 Bot"
-      : "群聊模式：输入 @ 补全成员，支持同一条消息 @多个Bot 并行呼叫";
+  // 微信 PC 招牌风格：群聊标题带括号人数，私聊仅显示名称
+  $("chat-title").textContent = isGroup ? `${room.name} (${room.member_ids.length})` : room.name;
 
-  const memberBar = $("member-bar");
-  if (room.kind === "group") {
-    memberBar.classList.remove("hidden");
-    memberBar.innerHTML = "";
-    room.member_ids.forEach((botId) => {
-      const bot = botById(botId);
-      if (!bot) return;
-      const chip = document.createElement("div");
-      chip.className = "member-chip";
-      chip.title = `点击插入 @${bot.id}`;
-      chip.innerHTML = `
-        <span class="status-dot ${bot.status}" style="position:static;border:none;width:8px;height:8px"></span>
-        <span>@${escapeHtml(bot.id)}</span>
-        <button class="chip-term" title="查看 ${escapeHtml(bot.display_name)} 实时终端">&gt;_</button>
-      `;
-      chip.addEventListener("click", () => appendMention(bot.id));
-      chip.querySelector(".chip-term").addEventListener("click", (e) => {
-        e.stopPropagation();
-        openTerminalDrawer(bot.id);
-      });
-      memberBar.appendChild(chip);
-    });
+  const subtag = $("chat-status-tag");
+  if (!isGroup) {
+    const bot = botById(room.dm_bot_id);
+    subtag.textContent = bot ? `@${bot.id} · ${bot.kind} · ${bot.status}` : "";
+    subtag.classList.toggle("hidden", !bot);
   } else {
-    memberBar.classList.add("hidden");
+    subtag.classList.add("hidden");
   }
+
+  $("btn-insert-mention").classList.toggle("hidden", !isGroup);
+  $("btn-insert-all").classList.toggle("hidden", !isGroup);
+  $("btn-composer-members").classList.toggle("hidden", !isGroup);
+  $("composer-hint").textContent = isGroup
+    ? "输入 @ 提及成员，支持同时 @多个Bot 并行呼叫"
+    : "Enter 发送 · Shift+Enter 换行";
 }
 
 function renderDispatchBar() {
@@ -285,25 +486,37 @@ function renderDispatchBar() {
   for (const [botId, info] of active.entries()) {
     const item = document.createElement("span");
     item.className = `dispatch-item ${info.phase}`;
-    item.textContent = `● ${info.botName} (${botId}): ${info.detail || info.phase}`;
+    item.textContent = `● ${info.botName} (${botId})：${info.detail || info.phase}`;
     bar.appendChild(item);
   }
 }
 
 function renderMessages() {
   const list = $("message-list");
+  const room = roomById(state.activeRoomId);
+  const isGroup = room?.kind === "group";
   const msgs = state.messagesByRoom.get(state.activeRoomId) || [];
   list.innerHTML = "";
 
   if (msgs.length === 0) {
     const empty = document.createElement("div");
-    empty.className = "msg-row system";
-    empty.innerHTML = `<div class="system-pill">暂无消息，开始发送第一条对话吧。</div>`;
+    empty.className = "wx-time-divider";
+    empty.textContent = isGroup ? "可在下方输入 @ 呼叫群内 Bot 开始协作" : "发送消息开始对话";
     list.appendChild(empty);
     return;
   }
 
+  let lastTs = 0;
   msgs.forEach((m) => {
+    const curTs = new Date(m.created_at).getTime() || 0;
+    if (curTs - lastTs > 5 * 60 * 1000) {
+      const divider = document.createElement("div");
+      divider.className = "wx-time-divider";
+      divider.textContent = formatShortTime(m.created_at);
+      list.appendChild(divider);
+      lastTs = curTs;
+    }
+
     const row = document.createElement("div");
     row.className = `msg-row ${m.sender_type}`;
 
@@ -313,64 +526,141 @@ function renderMessages() {
       return;
     }
 
-    const bot = m.sender_type === "bot" ? botById(m.sender_id) : null;
-    const bg =
-      m.sender_type === "user"
-        ? "#334155"
-        : COLOR_BY_KIND[bot?.kind || m.meta?.kind] || "#4f46e5";
-    const initials =
-      m.sender_type === "user"
-        ? "我"
-        : (bot?.kind || m.meta?.kind || "BT").slice(0, 2).toUpperCase();
+    const isUser = m.sender_type === "user";
+    const bot = !isUser ? botById(m.sender_id) : null;
+    const bg = isUser
+      ? "linear-gradient(135deg, #07c160, #10aeff)"
+      : botColor(bot || m.meta?.kind);
+    const initials = isUser ? "我" : botInitials(bot || m.meta?.kind);
 
-    const kindBadge =
-      m.sender_type === "bot" && (bot?.kind || m.meta?.kind)
-        ? `<span class="kind-badge">${escapeHtml(bot?.kind || m.meta?.kind)}</span>`
+    // 微信 PC 1:1 规则：群聊中他人气泡上方显示昵称，私聊中隐藏昵称
+    const senderLine =
+      !isUser && isGroup
+        ? `<div class="msg-sender-line"><span>${escapeHtml(m.sender_name)}</span></div>`
         : "";
-    const termBtn =
-      m.sender_type === "bot"
-        ? `<button class="link-btn msg-term-link" data-bot-id="${escapeHtml(m.sender_id)}">看终端</button>`
-        : "";
+
+    const termLink = !isUser
+      ? `<button class="msg-term-link" data-bot-id="${escapeHtml(m.sender_id)}">终端</button>`
+      : "";
 
     row.innerHTML = `
-      <div class="avatar" style="background:${bg}">${escapeHtml(initials)}</div>
+      <div class="wx-avatar msg-size" style="background:${bg}" title="${
+        !isUser && isGroup ? `点击 @${escapeHtml(m.sender_id)}` : escapeHtml(m.sender_name)
+      }">${escapeHtml(initials)}</div>
       <div class="msg-content-wrap">
-        <div class="msg-meta">
-          <span class="msg-sender">${escapeHtml(m.sender_name)}</span>
-          ${kindBadge}
-          <span>${formatTime(m.created_at)}</span>
-          ${termBtn}
+        ${senderLine}
+        <div class="msg-bubble-wrap">
+          <div class="msg-bubble">${renderMarkdown(m.content)}</div>
+          ${termLink}
         </div>
-        <div class="msg-bubble">${renderMarkdown(m.content)}</div>
       </div>
     `;
-    const link = row.querySelector(".msg-term-link");
-    if (link) {
-      link.addEventListener("click", () => openTerminalDrawer(m.sender_id));
+
+    if (!isUser) {
+      const avatarEl = row.querySelector(".wx-avatar");
+      avatarEl.addEventListener("click", () => {
+        if (isGroup) appendMention(m.sender_id);
+        else openTerminalDrawer(m.sender_id);
+      });
+      const link = row.querySelector(".msg-term-link");
+      if (link) {
+        link.addEventListener("click", () => openTerminalDrawer(m.sender_id));
+      }
     }
+
     list.appendChild(row);
   });
 
   list.scrollTop = list.scrollHeight;
 }
 
+async function refreshRoomMessages(roomId, silent = false) {
+  if (!roomId) return;
+  try {
+    const res = await api(`/api/rooms/${encodeURIComponent(roomId)}/messages?limit=150`);
+    const fresh = res.messages || [];
+    const prev = state.messagesByRoom.get(roomId) || [];
+    const changed =
+      fresh.length !== prev.length ||
+      (fresh.length > 0 && prev.length > 0 && fresh[fresh.length - 1].id !== prev[prev.length - 1].id);
+    state.messagesByRoom.set(roomId, fresh);
+    if (roomId === state.activeRoomId && (changed || !silent)) {
+      renderMessages();
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message, true);
+  }
+}
+
+function ensureDispatchSyncTimer() {
+  if (state.syncTimer) return;
+  state.syncTimer = setInterval(async () => {
+    const active = state.dispatches.get(state.activeRoomId);
+    if (!active || active.size === 0) {
+      clearInterval(state.syncTimer);
+      state.syncTimer = null;
+      return;
+    }
+    await refreshRoomMessages(state.activeRoomId, true);
+  }, 1500);
+}
+
+function updateSendButtonState() {
+  const hasText = $("composer-input").value.trim().length > 0;
+  $("btn-send").classList.toggle("ready", hasText);
+}
+
 async function sendMessage() {
   if (!state.activeRoomId) return;
+  const roomId = state.activeRoomId;
   const input = $("composer-input");
   const content = input.value.trim();
   if (!content) return;
 
   input.value = "";
+  updateSendButtonState();
   closeMentionPopover();
 
   try {
-    await api(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/messages`, {
+    const res = await api(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
       method: "POST",
       body: JSON.stringify({ content }),
     });
+    if (res.message) {
+      const list = state.messagesByRoom.get(roomId) || [];
+      if (!list.some((x) => x.id === res.message.id)) {
+        list.push(res.message);
+        state.messagesByRoom.set(roomId, list);
+      }
+      if (roomId === state.activeRoomId) {
+        renderMessages();
+      }
+    }
+    if (Array.isArray(res.dispatched_bot_ids) && res.dispatched_bot_ids.length > 0) {
+      let roomMap = state.dispatches.get(roomId);
+      if (!roomMap) {
+        roomMap = new Map();
+        state.dispatches.set(roomId, roomMap);
+      }
+      res.dispatched_bot_ids.forEach((botId) => {
+        const b = botById(botId);
+        if (!roomMap.has(botId)) {
+          roomMap.set(botId, {
+            botName: b ? b.display_name : botId,
+            phase: "queued",
+            detail: "正在输入...",
+          });
+        }
+      });
+      if (roomId === state.activeRoomId) renderDispatchBar();
+      ensureDispatchSyncTimer();
+    } else {
+      await refreshRoomMessages(roomId, true);
+    }
   } catch (err) {
     showToast(err.message, true);
     input.value = content;
+    updateSendButtonState();
   }
 }
 
@@ -378,11 +668,178 @@ function appendMention(botId) {
   const input = $("composer-input");
   const prefix = input.value && !input.value.endsWith(" ") ? " " : "";
   input.value += `${prefix}@${botId} `;
+  updateSendButtonState();
   input.focus();
+}
+
+/* ===== 微信 PC 风格 ··· 右侧聊天信息 / 群成员抽屉 ===== */
+function toggleInfoDrawer() {
+  const drawer = $("info-drawer");
+  if (!drawer.classList.contains("hidden")) {
+    closeInfoDrawer();
+    return;
+  }
+  closeTerminalDrawer();
+  drawer.classList.remove("hidden");
+  $("btn-toggle-info").classList.add("active");
+  renderInfoDrawer();
+}
+
+function closeInfoDrawer() {
+  $("info-drawer").classList.add("hidden");
+  $("btn-toggle-info").classList.remove("active");
+  state.infoRemoveMode = false;
+}
+
+function renderInfoDrawer() {
+  const room = roomById(state.activeRoomId);
+  const body = $("info-drawer-body");
+  if (!room) {
+    body.innerHTML = `<div class="wx-muted-text">未选择会话</div>`;
+    return;
+  }
+
+  if (room.kind === "group") {
+    $("info-drawer-title").textContent = "群聊信息";
+    const gridHtml = room.member_ids
+      .map((id) => {
+        const b = botById(id);
+        if (!b) return "";
+        const removeBtn = state.infoRemoveMode
+          ? `<button class="wx-member-remove-badge" data-remove-member="${escapeHtml(b.id)}" title="移出群聊">×</button>`
+          : "";
+        return `
+          <div class="wx-member-cell" data-member-id="${escapeHtml(b.id)}" title="点击插入 @${escapeHtml(b.id)}">
+            <div class="wx-avatar" style="background:${botColor(b)}">
+              ${escapeHtml(botInitials(b))}
+              <span class="status-dot ${b.status}"></span>
+            </div>
+            ${removeBtn}
+            <div class="wx-member-label">${escapeHtml(b.id)}</div>
+          </div>
+        `;
+      })
+      .join("");
+
+    body.innerHTML = `
+      <div class="wx-member-grid">
+        ${gridHtml}
+        <div class="wx-member-cell" id="info-btn-add-member" title="添加群成员">
+          <div class="wx-member-action-box">+</div>
+          <div class="wx-member-label">添加</div>
+        </div>
+        <div class="wx-member-cell" id="info-btn-toggle-remove" title="移出群成员">
+          <div class="wx-member-action-box ${state.infoRemoveMode ? "active" : ""}">−</div>
+          <div class="wx-member-label">${state.infoRemoveMode ? "完成" : "移出"}</div>
+        </div>
+      </div>
+      <div class="wx-info-divider"></div>
+      <div class="wx-info-field">
+        <label>群聊名称</label>
+        <div class="val">${escapeHtml(room.name)}</div>
+      </div>
+      <div class="wx-info-field">
+        <label>工作目录</label>
+        <div class="val">${escapeHtml(room.cwd)}</div>
+      </div>
+      <div class="wx-info-divider"></div>
+      <div class="wx-info-btns">
+        <button id="info-btn-at-all" class="btn btn-wx-default">插入 @all 全员并行呼叫</button>
+        <button id="info-btn-open-term" class="btn btn-wx-default">查看群成员实时终端</button>
+      </div>
+    `;
+
+    body.querySelectorAll("[data-member-id]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (state.infoRemoveMode) return;
+        appendMention(el.dataset.memberId);
+      });
+    });
+    body.querySelectorAll("[data-remove-member]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        try {
+          await api(
+            `/api/rooms/${encodeURIComponent(room.id)}/members/${encodeURIComponent(btn.dataset.removeMember)}`,
+            { method: "DELETE" }
+          );
+          await loadBotsAndRooms();
+          renderInfoDrawer();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    });
+    body.querySelector("#info-btn-add-member").addEventListener("click", () => openMemberPicker("add_members"));
+    body.querySelector("#info-btn-toggle-remove").addEventListener("click", () => {
+      state.infoRemoveMode = !state.infoRemoveMode;
+      renderInfoDrawer();
+    });
+    body.querySelector("#info-btn-at-all").addEventListener("click", () => appendMention("all"));
+    body.querySelector("#info-btn-open-term").addEventListener("click", () => {
+      const first = room.member_ids[0];
+      if (first) openTerminalDrawer(first);
+      else showToast("群内暂无成员", true);
+    });
+    return;
+  }
+
+  // 私聊信息抽屉
+  $("info-drawer-title").textContent = "聊天信息";
+  const bot = botById(room.dm_bot_id);
+  if (!bot) return;
+  body.innerHTML = `
+    <div class="wx-member-grid">
+      <div class="wx-member-cell" id="info-dm-avatar">
+        <div class="wx-avatar" style="background:${botColor(bot)}">
+          ${escapeHtml(botInitials(bot))}
+          <span class="status-dot ${bot.status}"></span>
+        </div>
+        <div class="wx-member-label">${escapeHtml(bot.id)}</div>
+      </div>
+      <div class="wx-member-cell" id="info-dm-create-group" title="基于该 Bot 发起群聊">
+        <div class="wx-member-action-box">+</div>
+        <div class="wx-member-label">建群</div>
+      </div>
+    </div>
+    <div class="wx-info-divider"></div>
+    <div class="wx-info-field"><label>Bot 名称</label><div class="val">${escapeHtml(bot.display_name)}</div></div>
+    <div class="wx-info-field"><label>工具类型 / 角色</label><div class="val">${escapeHtml(bot.kind)} · ${escapeHtml(bot.role)}</div></div>
+    <div class="wx-info-field"><label>运行状态</label><div class="val">${escapeHtml(bot.status)} ${bot.pane_id ? `(${escapeHtml(bot.pane_id)})` : ""}</div></div>
+    <div class="wx-info-field"><label>工作目录</label><div class="val">${escapeHtml(bot.cwd)}</div></div>
+    <div class="wx-info-divider"></div>
+    <div class="wx-info-btns">
+      <button id="info-dm-term" class="btn btn-wx-primary">查看实时 Herdr 终端</button>
+      <button id="info-dm-start" class="btn btn-wx-default">启动 Bot</button>
+      <button id="info-dm-stop" class="btn btn-danger">发送 Ctrl+C 中断</button>
+    </div>
+  `;
+  body.querySelector("#info-dm-create-group").addEventListener("click", () => openMemberPicker("create", [bot.id]));
+  body.querySelector("#info-dm-term").addEventListener("click", () => openTerminalDrawer(bot.id));
+  body.querySelector("#info-dm-start").addEventListener("click", async () => {
+    try {
+      showToast(`正在启动 @${bot.id}...`);
+      await api(`/api/bots/${encodeURIComponent(bot.id)}/start`, { method: "POST" });
+      await loadBotsAndRooms();
+      renderInfoDrawer();
+      showToast(`@${bot.id} 已就绪`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  body.querySelector("#info-dm-stop").addEventListener("click", async () => {
+    try {
+      await api(`/api/bots/${encodeURIComponent(bot.id)}/stop`, { method: "POST" });
+      showToast("已发送 Ctrl+C");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
 }
 
 /* ===== @ 自动补全 ===== */
 function handleComposerInput() {
+  updateSendButtonState();
   const room = roomById(state.activeRoomId);
   if (!room || room.kind !== "group") {
     closeMentionPopover();
@@ -401,13 +858,19 @@ function handleComposerInput() {
   const startPos = cursor - match[2].length - 1;
   const options = [];
   if ("all".startsWith(query)) {
-    options.push({ id: "all", label: "@all", desc: "并行呼叫群内全部 Bot" });
+    options.push({ id: "all", label: "所有人", sub: "@all", color: "#07c160", initials: "全" });
   }
   room.member_ids.forEach((id) => {
     const b = botById(id);
     if (!b) return;
     if (!query || b.id.toLowerCase().includes(query) || b.display_name.toLowerCase().includes(query)) {
-      options.push({ id: b.id, label: `@${b.id}`, desc: `${b.display_name} (${b.kind})` });
+      options.push({
+        id: b.id,
+        label: b.display_name,
+        sub: `@${b.id}`,
+        color: botColor(b),
+        initials: botInitials(b),
+      });
     }
   });
 
@@ -431,7 +894,11 @@ function renderMentionPopover() {
   state.mentionState.items.forEach((item, idx) => {
     const el = document.createElement("div");
     el.className = `mention-option ${idx === state.mentionState.selectedIdx ? "active" : ""}`;
-    el.innerHTML = `<strong>${escapeHtml(item.label)}</strong><span class="hint-text">${escapeHtml(item.desc)}</span>`;
+    el.innerHTML = `
+      <div class="wx-avatar" style="background:${item.color}">${escapeHtml(item.initials)}</div>
+      <span>${escapeHtml(item.label)}</span>
+      <span class="mention-option-sub">${escapeHtml(item.sub)}</span>
+    `;
     el.addEventListener("mousedown", (e) => {
       e.preventDefault();
       commitMention(item.id);
@@ -449,6 +916,7 @@ function commitMention(id) {
   input.value = before + inserted + after;
   const nextPos = before.length + inserted.length;
   input.setSelectionRange(nextPos, nextPos);
+  updateSendButtonState();
   closeMentionPopover();
   input.focus();
 }
@@ -458,12 +926,14 @@ function closeMentionPopover() {
   $("mention-popover").classList.add("hidden");
 }
 
-/* ===== 实时 Herdr 终端抽屉 ===== */
+/* ===== 右侧实时 Herdr 终端抽屉 ===== */
 function openTerminalDrawer(botId) {
   const bot = botById(botId);
   if (!bot) return;
+  closeInfoDrawer();
   state.terminalBotId = botId;
   $("terminal-drawer").classList.remove("hidden");
+  $("btn-toggle-terminal").classList.add("active");
   $("term-bot-name").textContent = `${bot.display_name} (@${bot.id})`;
   refreshTerminal(true);
 
@@ -477,6 +947,7 @@ function openTerminalDrawer(botId) {
 
 function closeTerminalDrawer() {
   $("terminal-drawer").classList.add("hidden");
+  $("btn-toggle-terminal").classList.remove("active");
   if (state.terminalTimer) {
     clearInterval(state.terminalTimer);
     state.terminalTimer = null;
@@ -494,8 +965,7 @@ async function refreshTerminal(forceScroll) {
     const badge = $("term-status-badge");
     badge.textContent = t.status;
     badge.className = `status-pill ${t.status}`;
-    $("term-meta").textContent =
-      `${t.session_target} · agent=${t.agent_name} · pane=${t.pane_id || "未启动"}`;
+    $("term-meta").textContent = `${t.session_target} · agent=${t.agent_name} · pane=${t.pane_id || "未启动"}`;
 
     const out = $("terminal-output");
     const nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 48;
@@ -508,17 +978,19 @@ async function refreshTerminal(forceScroll) {
   }
 }
 
-/* ===== Blocked 人工确认弹窗 ===== */
-function renderApprovalBell() {
+/* ===== Blocked 人工审批确认弹窗 ===== */
+function renderApprovalIndicators() {
   const pending = state.approvals.filter((a) => a.status === "pending");
-  const bell = $("approval-bell");
-  bell.classList.toggle("hidden", pending.length === 0);
-  $("approval-count").textContent = String(pending.length);
+  const count = pending.length;
+  $("approval-bell").classList.toggle("hidden", count === 0);
+  $("approval-count").textContent = String(count);
+  $("rail-approval-dot").classList.toggle("hidden", count === 0);
+  $("rail-approval-dot").textContent = String(count);
 }
 
 function openApprovalModal(approval) {
   state.activeApproval = approval;
-  $("apr-subtitle").textContent = `${approval.bot_display_name} (@${approval.bot_id}) 检测到 blocked 审批/提问框`;
+  $("apr-subtitle").textContent = `${approval.bot_display_name} 等待确认放行`;
   $("apr-bot-badge").textContent = `@${approval.bot_id}`;
   $("apr-pane-badge").textContent = `pane: ${approval.pane_id || "unknown"}`;
   $("apr-terminal-snapshot").textContent = approval.terminal_snapshot || "（无终端快照）";
@@ -542,7 +1014,106 @@ async function submitApproval(action, extra = {}) {
   }
 }
 
-/* ===== 添加 Bot / 新建群聊 / 群成员 / 会话配置 ===== */
+/* ===== 微信 PC 风格独立「设置」窗口 ===== */
+async function openSettingsModal(defaultTab = "session") {
+  $("modal-settings").classList.remove("hidden");
+  switchSettingsTab(defaultTab);
+  // 先用已加载配置即时渲染，消除打开瞬间空白，再后台刷新最新健康状态
+  renderSettingsModalData();
+  await loadConfigAndHealth();
+  renderSettingsModalData();
+}
+
+function switchSettingsTab(tab) {
+  document.querySelectorAll(".wx-settings-tab").forEach((el) => {
+    el.classList.toggle("active", el.dataset.settingsTab === tab);
+  });
+  ["session", "bots", "general"].forEach((name) => {
+    $(`settings-pane-${name}`).classList.toggle("hidden", name !== tab);
+  });
+  if (tab === "bots") renderSettingsBotList();
+}
+
+function renderSettingsModalData() {
+  if (!state.config || !state.health) return;
+  const h = state.config.herdr;
+  const s = state.config.server;
+
+  const box = $("health-box");
+  box.className = `wx-health-card ${state.health.ok ? "ok" : "warn"}`;
+  box.textContent = `${state.health.detail}（当前目标：${state.health.session_target}，运行时：${state.health.runtime}）`;
+
+  document.querySelectorAll('input[name="cfg-session-mode"]').forEach((r) => {
+    r.checked = r.value === h.session_mode;
+  });
+  $("cfg-session-name").value = h.session_name;
+  $("cfg-shared-container").value = h.shared_container;
+  syncSettingsModeRows();
+
+  $("general-info-box").innerHTML = `
+    <div class="wx-kv-row"><span>服务地址</span><code>http://${escapeHtml(s.host)}:${escapeHtml(s.port)}</code></div>
+    <div class="wx-kv-row"><span>配置文件</span><code>${escapeHtml(state.config.config_path || "内置默认配置")}</code></div>
+    <div class="wx-kv-row"><span>数据目录</span><code>${escapeHtml(s.data_dir)}</code></div>
+    <div class="wx-kv-row"><span>默认工作目录</span><code>${escapeHtml(h.default_cwd)}</code></div>
+    <div class="wx-kv-row"><span>Herdr 二进制</span><code>${escapeHtml(h.binary)}</code></div>
+  `;
+
+  renderSettingsBotList();
+}
+
+function syncSettingsModeRows() {
+  const checked = document.querySelector('input[name="cfg-session-mode"]:checked');
+  const mode = checked ? checked.value : "isolated";
+  $("cfg-session-name-row").classList.toggle("hidden", mode !== "isolated");
+  $("cfg-shared-container-row").classList.toggle("hidden", mode !== "shared_default");
+}
+
+function renderSettingsBotList() {
+  const container = $("settings-bot-list");
+  if (!container) return;
+  container.innerHTML = "";
+  state.bots.forEach((b) => {
+    const row = document.createElement("div");
+    row.className = "wx-settings-bot-item";
+    row.innerHTML = `
+      <div class="wx-settings-bot-left">
+        <div class="wx-avatar small" style="background:${botColor(b)}">${escapeHtml(botInitials(b))}</div>
+        <div>
+          <div style="font-weight:600;font-size:13px">${escapeHtml(b.display_name)} <span class="wx-tag">${escapeHtml(b.kind)}</span></div>
+          <div class="wx-muted-text">@${escapeHtml(b.id)} · ${escapeHtml(b.role)} · ${escapeHtml(b.status)}</div>
+        </div>
+      </div>
+      <div class="wx-settings-bot-actions">
+        <button class="btn btn-wx-default btn-small act-chat">发消息</button>
+        <button class="btn btn-wx-default btn-small act-term">终端</button>
+        <button class="btn btn-danger btn-small act-del">删除</button>
+      </div>
+    `;
+    row.querySelector(".act-chat").addEventListener("click", async () => {
+      $("modal-settings").classList.add("hidden");
+      switchMainNav("chats");
+      await selectRoom(`dm-${b.id}`);
+    });
+    row.querySelector(".act-term").addEventListener("click", () => {
+      $("modal-settings").classList.add("hidden");
+      openTerminalDrawer(b.id);
+    });
+    row.querySelector(".act-del").addEventListener("click", async () => {
+      if (!confirm(`确定删除 Bot "${b.display_name}" (@${b.id})？`)) return;
+      try {
+        await api(`/api/bots/${encodeURIComponent(b.id)}`, { method: "DELETE" });
+        await loadBotsAndRooms();
+        renderSettingsBotList();
+        showToast(`已删除 @${b.id}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    container.appendChild(row);
+  });
+}
+
+/* ===== 添加 Bot / 微信双栏发起群聊 ===== */
 function renderTemplateGrid() {
   const grid = $("template-grid");
   grid.innerHTML = "";
@@ -552,10 +1123,10 @@ function renderTemplateGrid() {
     card.innerHTML = `
       <div class="template-card-top">
         <span class="template-card-title">${escapeHtml(tpl.kind)}</span>
-        <span class="kind-badge" style="background:${tpl.accent_color}22;color:${tpl.accent_color}">${escapeHtml(tpl.badge)}</span>
+        <span class="wx-tag">${escapeHtml(tpl.badge)}</span>
       </div>
       <div class="template-card-desc">${escapeHtml(tpl.description)}</div>
-      <button type="button" class="btn btn-small btn-primary quick-add-btn">一键添加</button>
+      <button type="button" class="btn btn-small btn-wx-primary quick-add-btn">一键添加</button>
     `;
     card.addEventListener("click", () => {
       document.querySelectorAll(".template-card").forEach((c) => c.classList.remove("selected"));
@@ -574,6 +1145,7 @@ function renderTemplateGrid() {
         await loadBotsAndRooms();
         $("modal-add-bot").classList.add("hidden");
         showToast(`已一键添加 Bot: ${res.bot.display_name} (@${res.bot.id})`);
+        switchMainNav("chats");
         await selectRoom(res.dm_room.id);
       } catch (err) {
         showToast(err.message, true);
@@ -583,97 +1155,107 @@ function renderTemplateGrid() {
   });
 }
 
-function openNewGroupModal() {
-  const picker = $("group-member-picker");
-  picker.innerHTML = "";
-  state.bots.forEach((b) => {
-    const row = document.createElement("label");
-    row.className = "check-item";
-    row.innerHTML = `
-      <span><input type="checkbox" value="${escapeHtml(b.id)}" checked /> <strong>${escapeHtml(b.display_name)}</strong> (@${escapeHtml(b.id)})</span>
-      <span class="kind-badge">${escapeHtml(b.kind)}</span>
-    `;
-    picker.appendChild(row);
-  });
-  $("group-name-input").value = "";
-  $("group-cwd-input").value = "";
+let pickerSelectedSet = new Set();
+
+function openMemberPicker(mode = "create", preselected = null) {
+  state.pickerMode = mode;
+  state.pickerFilter = "";
+  $("picker-filter").value = "";
+
+  const room = roomById(state.activeRoomId);
+  if (mode === "add_members" && room) {
+    $("picker-modal-title").textContent = `添加群成员 · ${room.name}`;
+    $("picker-group-fields").classList.add("hidden");
+    $("btn-picker-confirm").textContent = "确定添加";
+    pickerSelectedSet = new Set();
+  } else {
+    $("picker-modal-title").textContent = "发起群聊";
+    $("picker-group-fields").classList.remove("hidden");
+    $("btn-picker-confirm").textContent = "发起群聊";
+    $("group-name-input").value = "";
+    $("group-cwd-input").value = "";
+    pickerSelectedSet = new Set(preselected || state.bots.map((b) => b.id));
+  }
+
+  renderMemberPicker();
   $("modal-new-group").classList.remove("hidden");
 }
 
-function openMembersModal() {
+function renderMemberPicker() {
+  const q = state.pickerFilter.trim().toLowerCase();
   const room = roomById(state.activeRoomId);
-  if (!room || room.kind !== "group") return;
-  $("members-modal-sub").textContent = `群聊：${room.name}`;
-  const list = $("members-manage-list");
+  const existing = state.pickerMode === "add_members" && room ? new Set(room.member_ids) : new Set();
+
+  const list = $("group-member-picker");
   list.innerHTML = "";
-  state.bots.forEach((b) => {
-    const inRoom = room.member_ids.includes(b.id);
-    const row = document.createElement("div");
-    row.className = "manage-item";
-    row.innerHTML = `
-      <div>
-        <strong>${escapeHtml(b.display_name)}</strong>
-        <span class="hint-text">@${escapeHtml(b.id)} · ${escapeHtml(b.kind)}</span>
-      </div>
-      <button class="btn btn-small ${inRoom ? "btn-danger" : "btn-primary"}">
-        ${inRoom ? "移出群聊" : "拉入群聊"}
-      </button>
-    `;
-    row.querySelector("button").addEventListener("click", async () => {
-      try {
-        if (inRoom) {
-          await api(`/api/rooms/${encodeURIComponent(room.id)}/members/${encodeURIComponent(b.id)}`, {
-            method: "DELETE",
-          });
-        } else {
-          await api(`/api/rooms/${encodeURIComponent(room.id)}/members`, {
-            method: "POST",
-            body: JSON.stringify({ bot_id: b.id }),
-          });
-        }
-        await loadBotsAndRooms();
-        openMembersModal();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+  state.bots
+    .filter((b) => {
+      if (existing.has(b.id)) return false;
+      return !q || b.display_name.toLowerCase().includes(q) || b.id.toLowerCase().includes(q);
+    })
+    .forEach((b) => {
+      const row = document.createElement("label");
+      row.className = "wx-picker-row";
+      row.innerHTML = `
+        <input type="checkbox" ${pickerSelectedSet.has(b.id) ? "checked" : ""} />
+        <div class="wx-avatar small" style="background:${botColor(b)}">${escapeHtml(botInitials(b))}</div>
+        <div style="min-width:0">
+          <div style="font-size:13px;font-weight:500">${escapeHtml(b.display_name)}</div>
+          <div class="wx-muted-text">@${escapeHtml(b.id)} · ${escapeHtml(b.kind)}</div>
+        </div>
+      `;
+      row.querySelector("input").addEventListener("change", (e) => {
+        if (e.target.checked) pickerSelectedSet.add(b.id);
+        else pickerSelectedSet.delete(b.id);
+        renderPickerSelectedPreview();
+      });
+      list.appendChild(row);
     });
-    list.appendChild(row);
+
+  if (list.children.length === 0) {
+    list.innerHTML = `<div class="wx-muted-text" style="padding:16px;text-align:center">暂无可添加的 Bot</div>`;
+  }
+  renderPickerSelectedPreview();
+}
+
+function renderPickerSelectedPreview() {
+  const ids = Array.from(pickerSelectedSet);
+  $("picker-selected-count").textContent = String(ids.length);
+  const preview = $("picker-selected-preview");
+  preview.innerHTML = "";
+  ids.forEach((id) => {
+    const b = botById(id);
+    if (!b) return;
+    const chip = document.createElement("div");
+    chip.className = "wx-selected-chip";
+    chip.innerHTML = `<span>${escapeHtml(b.display_name)}</span>`;
+    preview.appendChild(chip);
   });
-  $("modal-members").classList.remove("hidden");
-}
-
-async function openConfigModal() {
-  await loadConfigAndHealth();
-  const h = state.config.herdr;
-  $("cfg-session-mode").value = h.session_mode;
-  $("cfg-session-name").value = h.session_name;
-  $("cfg-shared-container").value = h.shared_container;
-  syncConfigFormVisibility();
-
-  const box = $("health-box");
-  box.className = `health-box ${state.health.ok ? "ok" : "warn"}`;
-  box.textContent = `当前运行状态：${state.health.detail}（mode=${state.health.session_mode}, target=${state.health.session_target}, runtime=${state.health.runtime}）`;
-  $("modal-config").classList.remove("hidden");
-}
-
-function syncConfigFormVisibility() {
-  const mode = $("cfg-session-mode").value;
-  $("cfg-session-name-row").classList.toggle("hidden", mode !== "isolated");
-  $("cfg-shared-container-row").classList.toggle("hidden", mode !== "shared_default");
 }
 
 /* ===== WebSocket 实时事件 ===== */
 function connectWs() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
-  const statusEl = $("ws-status");
+  const dot = $("rail-ws-dot");
 
-  ws.onopen = () => {
-    statusEl.textContent = "● 实时通道已连接";
+  ws.onopen = async () => {
+    dot.className = "ws-dot";
+    dot.title = "实时通道已连接";
+    if (state.wsConnectedOnce) {
+      await Promise.all([loadConfigAndHealth(), loadBotsAndRooms(), loadPendingApprovals()]);
+      if (state.activeRoomId && roomById(state.activeRoomId)) {
+        await refreshRoomMessages(state.activeRoomId, false);
+      } else if (state.rooms.length > 0) {
+        await selectRoom(state.rooms[0].id);
+      }
+    }
+    state.wsConnectedOnce = true;
   };
 
   ws.onclose = () => {
-    statusEl.textContent = "○ 连接断开，重连中...";
+    dot.className = "ws-dot offline";
+    dot.title = "连接断开，重连中...";
     setTimeout(connectWs, 2000);
   };
 
@@ -701,8 +1283,9 @@ function handleWsEvent(event) {
       const idx = state.bots.findIndex((b) => b.id === event.bot.id);
       if (idx >= 0) state.bots[idx] = event.bot;
       else state.bots.push(event.bot);
-      renderSidebar();
+      renderSessionList();
       renderChatHeader();
+      if (!$("info-drawer").classList.contains("hidden")) renderInfoDrawer();
       if (state.terminalBotId === event.bot.id && !$("terminal-drawer").classList.contains("hidden")) {
         refreshTerminal(false);
       }
@@ -716,12 +1299,16 @@ function handleWsEvent(event) {
       }
       if (event.phase === "done" || event.phase === "error") {
         roomMap.delete(event.bot_id);
+        if (event.room_id === state.activeRoomId) {
+          refreshRoomMessages(event.room_id, true);
+        }
       } else {
         roomMap.set(event.bot_id, {
           botName: event.bot_name,
           phase: event.phase,
           detail: event.detail,
         });
+        ensureDispatchSyncTimer();
       }
       if (event.room_id === state.activeRoomId) {
         renderDispatchBar();
@@ -732,13 +1319,13 @@ function handleWsEvent(event) {
       const idx = state.approvals.findIndex((a) => a.id === event.approval.id);
       if (idx >= 0) state.approvals[idx] = event.approval;
       else state.approvals.unshift(event.approval);
-      renderApprovalBell();
+      renderApprovalIndicators();
       openApprovalModal(event.approval);
       break;
     }
     case "approval_resolved": {
       state.approvals = state.approvals.filter((a) => a.id !== event.approval.id);
-      renderApprovalBell();
+      renderApprovalIndicators();
       if (state.activeApproval && state.activeApproval.id === event.approval.id) {
         $("modal-approval").classList.add("hidden");
         state.activeApproval = null;
@@ -749,9 +1336,11 @@ function handleWsEvent(event) {
       const idx = state.rooms.findIndex((r) => r.id === event.room.id);
       if (idx >= 0) state.rooms[idx] = event.room;
       else state.rooms.unshift(event.room);
-      renderSidebar();
+      renderSessionList();
+      renderContactsList();
       if (event.room.id === state.activeRoomId) {
         renderChatHeader();
+        if (!$("info-drawer").classList.contains("hidden")) renderInfoDrawer();
       }
       break;
     }
@@ -764,13 +1353,59 @@ function handleWsEvent(event) {
 
 /* ===== 事件绑定 ===== */
 function bindEvents() {
+  $("nav-chats").addEventListener("click", () => switchMainNav("chats"));
+  $("nav-contacts").addEventListener("click", () => switchMainNav("contacts"));
+  $("btn-open-settings").addEventListener("click", () => openSettingsModal("session"));
+  $("session-pill").addEventListener("click", () => openSettingsModal("session"));
+
+  // 左栏 + 快捷菜单
+  $("btn-plus-menu").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("plus-dropdown").classList.toggle("hidden");
+  });
+  document.addEventListener("click", () => $("plus-dropdown").classList.add("hidden"));
+  $("menu-new-group").addEventListener("click", () => openMemberPicker("create"));
+  $("menu-add-bot").addEventListener("click", () => $("modal-add-bot").classList.remove("hidden"));
+  $("contact-quick-add-bot").addEventListener("click", () => $("modal-add-bot").classList.remove("hidden"));
+  $("contact-quick-new-group").addEventListener("click", () => openMemberPicker("create"));
+
   $("sidebar-filter").addEventListener("input", (e) => {
     state.filterText = e.target.value;
-    renderSidebar();
+    renderSessionList();
+    renderContactsList();
   });
 
+  // 聊天区与工具栏
   $("btn-send").addEventListener("click", sendMessage);
   $("btn-insert-all").addEventListener("click", () => appendMention("all"));
+  $("btn-insert-mention").addEventListener("click", () => {
+    const input = $("composer-input");
+    const pos = input.selectionStart || input.value.length;
+    input.value = input.value.slice(0, pos) + "@" + input.value.slice(pos);
+    input.setSelectionRange(pos + 1, pos + 1);
+    input.focus();
+    handleComposerInput();
+  });
+  $("btn-composer-members").addEventListener("click", toggleInfoDrawer);
+  $("btn-toggle-info").addEventListener("click", toggleInfoDrawer);
+  $("btn-close-info").addEventListener("click", closeInfoDrawer);
+
+  const openCurrentTerminal = () => {
+    if (!$("terminal-drawer").classList.contains("hidden")) {
+      closeTerminalDrawer();
+      return;
+    }
+    const room = roomById(state.activeRoomId);
+    const targetBotId =
+      (room && room.kind === "dm" && room.dm_bot_id) ||
+      (room && room.member_ids[0]) ||
+      (state.bots[0] && state.bots[0].id);
+    if (targetBotId) openTerminalDrawer(targetBotId);
+    else showToast("暂无可查看的 Bot", true);
+  };
+  $("btn-toggle-terminal").addEventListener("click", openCurrentTerminal);
+  $("btn-composer-terminal").addEventListener("click", openCurrentTerminal);
+  $("rail-terminal-btn").addEventListener("click", openCurrentTerminal);
 
   const input = $("composer-input");
   input.addEventListener("input", handleComposerInput);
@@ -809,21 +1444,7 @@ function bindEvents() {
     }
   });
 
-  $("btn-toggle-terminal").addEventListener("click", () => {
-    const drawer = $("terminal-drawer");
-    if (!drawer.classList.contains("hidden")) {
-      closeTerminalDrawer();
-      return;
-    }
-    const room = roomById(state.activeRoomId);
-    const targetBotId =
-      (room && room.kind === "dm" && room.dm_bot_id) ||
-      (room && room.member_ids[0]) ||
-      (state.bots[0] && state.bots[0].id);
-    if (targetBotId) openTerminalDrawer(targetBotId);
-    else showToast("暂无可查看的 Bot", true);
-  });
-
+  // 实时终端抽屉按钮
   $("btn-close-terminal").addEventListener("click", closeTerminalDrawer);
   $("term-source").addEventListener("change", () => refreshTerminal(true));
   $("btn-term-refresh").addEventListener("click", () => refreshTerminal(true));
@@ -882,12 +1503,7 @@ function bindEvents() {
     }
   });
 
-  // 弹窗触发按钮
-  $("btn-add-bot").addEventListener("click", () => $("modal-add-bot").classList.remove("hidden"));
-  $("btn-new-group").addEventListener("click", openNewGroupModal);
-  $("btn-manage-members").addEventListener("click", openMembersModal);
-  $("session-pill").addEventListener("click", openConfigModal);
-  $("btn-open-config").addEventListener("click", openConfigModal);
+  // 审批提醒
   $("approval-bell").addEventListener("click", () => {
     const first = state.approvals.find((a) => a.status === "pending");
     if (first) openApprovalModal(first);
@@ -897,8 +1513,10 @@ function bindEvents() {
     btn.addEventListener("click", () => $(btn.dataset.closeModal).classList.add("hidden"));
   });
 
-  // 审批弹窗动作
   $("btn-apr-enter").addEventListener("click", () => submitApproval("approve"));
+  $("btn-apr-down-enter").addEventListener("click", () =>
+    submitApproval("custom_keys", { keys: ["down", "enter"] })
+  );
   $("btn-apr-y").addEventListener("click", () => submitApproval("approve_y"));
   $("btn-apr-esc").addEventListener("click", () => submitApproval("reject"));
   $("btn-apr-n").addEventListener("click", () => submitApproval("reject_n"));
@@ -908,8 +1526,43 @@ function bindEvents() {
     submitApproval("custom_text", { text });
   });
   $("btn-apr-view-term").addEventListener("click", () => {
-    if (state.activeApproval) {
-      openTerminalDrawer(state.activeApproval.bot_id);
+    if (state.activeApproval) openTerminalDrawer(state.activeApproval.bot_id);
+  });
+
+  // 设置窗口交互
+  document.querySelectorAll(".wx-settings-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchSettingsTab(btn.dataset.settingsTab));
+  });
+  $("btn-recheck-health").addEventListener("click", async () => {
+    await loadConfigAndHealth();
+    showToast("已刷新连接状态");
+  });
+  $("btn-settings-add-bot").addEventListener("click", () => {
+    $("modal-add-bot").classList.remove("hidden");
+  });
+  document.querySelectorAll('input[name="cfg-session-mode"]').forEach((r) => {
+    r.addEventListener("change", syncSettingsModeRows);
+  });
+  $("form-session-config").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const checked = document.querySelector('input[name="cfg-session-mode"]:checked');
+    const mode = checked ? checked.value : "isolated";
+    try {
+      const res = await api("/api/config/session-mode", {
+        method: "POST",
+        body: JSON.stringify({
+          session_mode: mode,
+          session_name: $("cfg-session-name").value.trim() || null,
+          shared_container: $("cfg-shared-container").value,
+          persist: $("cfg-persist").checked,
+        }),
+      });
+      state.health = res.health;
+      await loadConfigAndHealth();
+      await loadBotsAndRooms();
+      showToast(`已切换到 ${res.herdr.session_mode} 模式`);
+    } catch (err) {
+      showToast(err.message, true);
     }
   });
 
@@ -935,55 +1588,63 @@ function bindEvents() {
       $("modal-add-bot").classList.add("hidden");
       $("form-add-bot").reset();
       showToast(`已创建 Bot: ${res.bot.display_name} (@${res.bot.id})`);
+      switchMainNav("chats");
       await selectRoom(res.dm_room.id);
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
-  // 新建群聊表单
+  // 发起群聊 / 添加群成员表单
+  $("picker-filter").addEventListener("input", (e) => {
+    state.pickerFilter = e.target.value;
+    renderMemberPicker();
+  });
+
   $("form-new-group").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const member_ids = Array.from(
-      $("group-member-picker").querySelectorAll("input[type='checkbox']:checked")
-    ).map((el) => el.value);
+    const ids = Array.from(pickerSelectedSet);
+    if (state.pickerMode === "add_members") {
+      if (ids.length === 0) {
+        showToast("请至少选择一位 Bot", true);
+        return;
+      }
+      try {
+        for (const botId of ids) {
+          await api(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/members`, {
+            method: "POST",
+            body: JSON.stringify({ bot_id: botId }),
+          });
+        }
+        await loadBotsAndRooms();
+        $("modal-new-group").classList.add("hidden");
+        renderInfoDrawer();
+        showToast(`已添加 ${ids.length} 位群成员`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+
+    const name = $("group-name-input").value.trim();
+    if (!name) {
+      showToast("请输入群聊名称", true);
+      return;
+    }
     try {
       const res = await api("/api/rooms", {
         method: "POST",
         body: JSON.stringify({
-          name: $("group-name-input").value.trim(),
+          name,
           cwd: $("group-cwd-input").value.trim() || null,
-          member_ids,
+          member_ids: ids,
         }),
       });
       await loadBotsAndRooms();
       $("modal-new-group").classList.add("hidden");
       showToast(`已创建群聊：${res.room.name}`);
+      switchMainNav("chats");
       await selectRoom(res.room.id);
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  // 会话配置表单
-  $("cfg-session-mode").addEventListener("change", syncConfigFormVisibility);
-  $("form-session-config").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const res = await api("/api/config/session-mode", {
-        method: "POST",
-        body: JSON.stringify({
-          session_mode: $("cfg-session-mode").value,
-          session_name: $("cfg-session-name").value.trim() || null,
-          shared_container: $("cfg-shared-container").value,
-          persist: $("cfg-persist").checked,
-        }),
-      });
-      state.health = res.health;
-      await loadConfigAndHealth();
-      await loadBotsAndRooms();
-      $("modal-config").classList.add("hidden");
-      showToast(`已切换到 ${res.herdr.session_mode} 模式`);
     } catch (err) {
       showToast(err.message, true);
     }

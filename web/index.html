@@ -3,111 +3,202 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Herder Bot · 多 Agent 协作聊天室</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><rect width='36' height='36' rx='10' fill='%234f46e5'/><text x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='15'>HB</text></svg>" />
+  <title>Herder Bot · 微信风多 Agent 协作端</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><rect width='36' height='36' rx='6' fill='%2307C160'/><text x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='15'>HB</text></svg>" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <!-- 左侧会话与 Bot 侧边栏 -->
-    <aside class="sidebar">
-      <div class="sidebar-header">
-        <div class="brand">
-          <div class="brand-logo">HB</div>
-          <div class="brand-meta">
-            <h1>Herder Bot</h1>
-            <button id="session-pill" class="session-pill" title="点击查看或切换 Herdr 会话模式">
-              <span class="dot"></span>
-              <span id="session-pill-text">连接中...</span>
-            </button>
-          </div>
+  <div id="app" class="wx-shell">
+    <!-- 第一栏：微信 PC 左侧深灰图标导航栏 (60px) -->
+    <nav class="wx-rail" aria-label="主导航">
+      <div class="wx-rail-top">
+        <div class="wx-me-avatar" id="rail-me-avatar" title="Herder Bot 本地端">
+          <span>我</span>
+          <i id="rail-ws-dot" class="ws-dot connecting" title="连接中..."></i>
         </div>
-        <button id="approval-bell" class="approval-bell hidden" title="有 Agent 阻塞等待确认">
-          <span>待确认</span>
-          <span id="approval-count" class="badge">0</span>
+
+        <button id="nav-chats" class="wx-rail-btn active" title="聊天">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+            <path d="M12 3C6.48 3 2 6.86 2 11.62c0 2.57 1.31 4.88 3.4 6.46l-.84 3.04a.5.5 0 0 0 .73.57l3.38-1.76c1.05.3 2.17.46 3.33.46 5.52 0 10-3.86 10-8.77C22 6.86 17.52 3 12 3z"/>
+          </svg>
+          <span id="rail-approval-dot" class="wx-red-badge hidden">0</span>
+        </button>
+
+        <button id="nav-contacts" class="wx-rail-btn" title="通讯录 / Bot 角色库">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/>
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
         </button>
       </div>
 
-      <div class="sidebar-actions">
-        <button id="btn-new-group" class="btn btn-primary">+ 新建群聊</button>
-        <button id="btn-add-bot" class="btn btn-secondary">+ 添加 Bot</button>
-      </div>
+      <div class="wx-rail-bottom">
+        <button id="approval-bell" class="wx-rail-btn approval-alert hidden" title="有 Herdr 终端阻塞等待确认">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+          </svg>
+          <span id="approval-count" class="wx-red-badge">0</span>
+        </button>
 
-      <div class="sidebar-search">
-        <input id="sidebar-filter" type="text" placeholder="搜索群聊或 Bot..." />
-      </div>
+        <button id="rail-terminal-btn" class="wx-rail-btn" title="切换实时 Herdr 终端抽屉">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5"/>
+            <line x1="12" y1="19" x2="20" y2="19"/>
+          </svg>
+        </button>
 
-      <div class="sidebar-scroll">
-        <section class="nav-section">
-          <div class="nav-section-title">
-            <span>群聊 · Groups</span>
-            <span id="group-count" class="count">0</span>
+        <button id="btn-open-settings" class="wx-rail-btn" title="设置">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"/>
+            <line x1="4" y1="12" x2="20" y2="12"/>
+            <line x1="4" y1="17" x2="20" y2="17"/>
+          </svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- 第二栏：微信 PC 中间会话/通讯录列表栏 (256px) -->
+    <aside class="wx-list-col">
+      <div class="wx-search-bar">
+        <div class="wx-search-input-wrap">
+          <svg class="wx-search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/>
+            <line x1="20" y1="20" x2="16.65" y2="16.65"/>
+          </svg>
+          <input id="sidebar-filter" type="text" placeholder="搜索" autocomplete="off" />
+        </div>
+        <div class="wx-plus-wrap">
+          <button id="btn-plus-menu" class="wx-plus-btn" title="发起群聊 / 添加 Bot">+</button>
+          <div id="plus-dropdown" class="wx-dropdown hidden">
+            <button id="menu-new-group" class="wx-dropdown-item">
+              <span class="ico">👥</span><span>发起群聊</span>
+            </button>
+            <button id="menu-add-bot" class="wx-dropdown-item">
+              <span class="ico">🤖</span><span>添加新 Bot</span>
+            </button>
           </div>
-          <div id="group-list" class="nav-list"></div>
-        </section>
-
-        <section class="nav-section">
-          <div class="nav-section-title">
-            <span>单聊 &amp; Bots · DM</span>
-            <span id="bot-count" class="count">0</span>
-          </div>
-          <div id="dm-list" class="nav-list"></div>
-        </section>
+        </div>
       </div>
 
-      <div class="sidebar-footer">
-        <span id="ws-status" class="ws-status">WS 连接中...</span>
-        <button id="btn-open-config" class="link-btn">会话配置</button>
+      <!-- 视图 A：聊天列表（私聊 + 群聊统一微信会话流） -->
+      <div id="chat-list-panel" class="wx-list-scroll">
+        <div id="session-list" class="wx-session-list"></div>
       </div>
+
+      <!-- 视图 B：通讯录（群聊 + Bot 角色库） -->
+      <div id="contact-list-panel" class="wx-list-scroll hidden">
+        <div class="wx-contact-group-title">快捷操作</div>
+        <div class="wx-contact-row" id="contact-quick-add-bot">
+          <div class="wx-avatar small green">+</div>
+          <div class="wx-contact-name">添加新 Bot</div>
+        </div>
+        <div class="wx-contact-row" id="contact-quick-new-group">
+          <div class="wx-avatar small blue">群</div>
+          <div class="wx-contact-name">发起群聊</div>
+        </div>
+        <div class="wx-contact-group-title">群聊 (<span id="contact-group-count">0</span>)</div>
+        <div id="contact-group-list"></div>
+        <div class="wx-contact-group-title">Bots (<span id="contact-bot-count">0</span>)</div>
+        <div id="contact-bot-list"></div>
+      </div>
+
+      <!-- 底部克制的 Herdr 会话状态指示条（点击直达设置） -->
+      <button id="session-pill" class="wx-list-footer" title="点击打开设置切换 Herdr 会话模式">
+        <span class="status-dot idle" id="session-pill-dot"></span>
+        <span id="session-pill-text">Herdr 连接中...</span>
+      </button>
     </aside>
 
-    <!-- 中间主聊天区 -->
-    <main class="chat-main">
-      <header class="chat-header">
-        <div class="chat-title-wrap">
-          <div class="chat-title-row">
-            <h2 id="chat-title">请选择会话</h2>
-            <span id="chat-kind-badge" class="kind-badge">GROUP</span>
+    <!-- 第三栏：主工作区（聊天面板 或 通讯录名片页） -->
+    <main class="wx-stage">
+      <!-- 主聊天区 -->
+      <section id="chat-panel" class="wx-chat-panel">
+        <header class="wx-chat-header">
+          <div class="wx-chat-header-left">
+            <h2 id="chat-title" class="wx-chat-title">请选择会话</h2>
+            <span id="chat-status-tag" class="wx-chat-subtag hidden"></span>
           </div>
-          <div id="chat-subtitle" class="chat-subtitle">点击左侧群聊或 Bot 开始对话</div>
-        </div>
-        <div class="chat-header-actions">
-          <button id="btn-manage-members" class="btn btn-ghost hidden">群成员</button>
-          <button id="btn-toggle-terminal" class="btn btn-ghost">实时终端</button>
-        </div>
-      </header>
+          <div class="wx-chat-header-right">
+            <button id="btn-toggle-terminal" class="wx-head-icon-btn" title="查看实时 Herdr 终端">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5"/>
+                <line x1="12" y1="19" x2="20" y2="19"/>
+              </svg>
+            </button>
+            <button id="btn-toggle-info" class="wx-head-icon-btn" title="聊天信息">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <circle cx="5" cy="12" r="1.7"/>
+                <circle cx="12" cy="12" r="1.7"/>
+                <circle cx="19" cy="12" r="1.7"/>
+              </svg>
+            </button>
+          </div>
+        </header>
 
-      <!-- 群成员快捷提及条 -->
-      <div id="member-bar" class="member-bar hidden"></div>
+        <!-- 消息流 -->
+        <div id="message-list" class="wx-message-list"></div>
 
-      <!-- 并行执行进度条 -->
-      <div id="dispatch-bar" class="dispatch-bar hidden"></div>
+        <!-- 并行派发状态轻提示条 -->
+        <div id="dispatch-bar" class="wx-dispatch-bar hidden"></div>
 
-      <!-- 消息流 -->
-      <div id="message-list" class="message-list"></div>
-
-      <!-- 输入区（含 @ 自动补全弹层） -->
-      <footer class="composer-wrap">
-        <div id="mention-popover" class="mention-popover hidden"></div>
-        <div class="composer-box">
+        <!-- 微信 PC 底部输入区 -->
+        <footer class="wx-composer">
+          <div id="mention-popover" class="wx-mention-popover hidden"></div>
+          <div class="wx-composer-toolbar">
+            <button id="btn-insert-mention" class="wx-tool-btn hidden" title="提及群成员 (@)">@</button>
+            <button id="btn-insert-all" class="wx-tool-btn hidden" title="并行呼叫群内全部 Bot">@all</button>
+            <button id="btn-composer-terminal" class="wx-tool-btn" title="展开实时 Herdr 终端">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5"/>
+                <line x1="12" y1="19" x2="20" y2="19"/>
+              </svg>
+            </button>
+            <button id="btn-composer-members" class="wx-tool-btn hidden" title="管理群成员">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+                <circle cx="9" cy="7" r="4"/>
+                <line x1="19" y1="8" x2="19" y2="14"/>
+                <line x1="22" y1="11" x2="16" y2="11"/>
+              </svg>
+            </button>
+            <span id="composer-hint" class="wx-composer-hint"></span>
+          </div>
           <textarea
             id="composer-input"
-            rows="2"
-            placeholder="输入消息… 群聊中使用 @bot 精准呼叫，支持同一条消息 @多个Bot 并行协作（Enter 发送，Shift+Enter 换行）"
+            class="wx-composer-textarea"
+            placeholder=""
+            spellcheck="false"
           ></textarea>
-          <div class="composer-toolbar">
-            <div class="composer-hints">
-              <button id="btn-insert-all" class="chip-btn hidden">@all 全员</button>
-              <span class="hint-text" id="composer-hint">单聊直达 · 群聊输入 @ 触发补全</span>
-            </div>
-            <button id="btn-send" class="btn btn-primary">发送</button>
+          <div class="wx-composer-footer">
+            <button id="btn-send" class="wx-send-btn">发送(S)</button>
           </div>
+        </footer>
+      </section>
+
+      <!-- 通讯录右侧名片页（微信 PC 经典居中名片） -->
+      <section id="contact-detail-panel" class="wx-contact-detail hidden">
+        <div id="contact-card-empty" class="wx-empty-logo">
+          <div class="wx-watermark">HB</div>
+          <p>选择左侧 Bot 或群聊查看详情</p>
         </div>
-      </footer>
+        <div id="contact-card-box" class="wx-contact-card hidden"></div>
+      </section>
     </main>
 
-    <!-- 右侧实时 Herdr 终端抽屉 -->
-    <aside id="terminal-drawer" class="terminal-drawer hidden">
+    <!-- 右侧抽屉 1：微信 PC 风格聊天信息 / 群成员侧边抽屉 (点击 ··· 展开) -->
+    <aside id="info-drawer" class="wx-info-drawer hidden">
+      <div class="wx-info-header">
+        <span id="info-drawer-title">聊天信息</span>
+        <button id="btn-close-info" class="wx-close-x" title="关闭">✕</button>
+      </div>
+      <div id="info-drawer-body" class="wx-info-body"></div>
+    </aside>
+
+    <!-- 右侧抽屉 2：实时 Herdr 终端抽屉 -->
+    <aside id="terminal-drawer" class="wx-terminal-drawer hidden">
       <div class="terminal-header">
         <div>
           <div class="terminal-title-row">
@@ -117,7 +208,7 @@
           </div>
           <div id="term-meta" class="terminal-meta">未选择 Bot</div>
         </div>
-        <button id="btn-close-terminal" class="icon-btn" title="关闭终端抽屉">✕</button>
+        <button id="btn-close-terminal" class="wx-close-x dark" title="关闭终端抽屉">✕</button>
       </div>
 
       <div class="terminal-controls">
@@ -125,8 +216,8 @@
           <option value="recent-unwrapped">完整输出 (recent-unwrapped)</option>
           <option value="visible">当前屏幕 (visible)</option>
         </select>
-        <button id="btn-term-start" class="btn btn-small btn-secondary">启动 Bot</button>
-        <button id="btn-term-refresh" class="btn btn-small btn-ghost">刷新</button>
+        <button id="btn-term-start" class="btn btn-small btn-wx-ghost-dark">启动 Bot</button>
+        <button id="btn-term-refresh" class="btn btn-small btn-wx-ghost-dark">刷新</button>
         <button id="btn-term-stop" class="btn btn-small btn-danger">Ctrl+C</button>
       </div>
 
@@ -135,6 +226,7 @@
       <div class="terminal-keys">
         <div class="quick-keys">
           <button class="key-btn" data-keys="enter">Enter</button>
+          <button class="key-btn" data-keys="down,enter">↓ + Enter</button>
           <button class="key-btn" data-keys="y,enter">y + Enter</button>
           <button class="key-btn" data-keys="n,enter">n + Enter</button>
           <button class="key-btn" data-keys="esc">Esc</button>
@@ -142,59 +234,170 @@
         </div>
         <div class="term-input-row">
           <input id="term-text-input" type="text" placeholder="向终端发送文本并回车..." />
-          <button id="btn-term-send-text" class="btn btn-small btn-primary">发送</button>
+          <button id="btn-term-send-text" class="btn btn-small btn-wx-primary">发送</button>
         </div>
       </div>
     </aside>
   </div>
 
-  <!-- 弹窗 1：Blocked 人工审批确认（Needs You） -->
-  <div id="modal-approval" class="modal-backdrop hidden">
-    <div class="modal modal-approval">
-      <div class="modal-header warning">
-        <div>
-          <h3>⚠️ Herdr 终端阻塞 · 需要你的确认</h3>
-          <p id="apr-subtitle" class="modal-sub">Bot 正在等待审批或交互输入</p>
-        </div>
-        <button class="icon-btn" data-close-modal="modal-approval">✕</button>
+  <!-- 微信 PC 风格独立「设置」窗口（左侧分类 + 右侧表单，仅组织现有设置项） -->
+  <div id="modal-settings" class="wx-modal-backdrop hidden">
+    <div class="wx-settings-window">
+      <div class="wx-window-bar">
+        <span>设置</span>
+        <button class="wx-close-x" data-close-modal="modal-settings" title="关闭">✕</button>
       </div>
-      <div class="modal-body">
-        <div class="apr-meta-row">
-          <span id="apr-bot-badge" class="kind-badge">bot</span>
-          <span id="apr-pane-badge" class="mono-tag">pane</span>
-          <button id="btn-apr-view-term" class="link-btn">在右侧打开完整终端</button>
-        </div>
-        <pre id="apr-terminal-snapshot" class="terminal-output compact"></pre>
-        <div class="apr-actions">
-          <button id="btn-apr-enter" class="btn btn-primary">确认放行 (Enter)</button>
-          <button id="btn-apr-y" class="btn btn-success">确认 (y + Enter)</button>
-          <button id="btn-apr-esc" class="btn btn-danger">取消 (Esc)</button>
-          <button id="btn-apr-n" class="btn btn-secondary">拒绝 (n + Enter)</button>
-        </div>
-        <div class="apr-custom">
-          <input id="apr-custom-input" type="text" placeholder="或输入自定义文本/选项后发送并回车..." />
-          <button id="btn-apr-custom-send" class="btn btn-secondary">发送文本</button>
+      <div class="wx-settings-body">
+        <aside class="wx-settings-nav">
+          <button class="wx-settings-tab active" data-settings-tab="session">会话与连接</button>
+          <button class="wx-settings-tab" data-settings-tab="bots">Bot 管理</button>
+          <button class="wx-settings-tab" data-settings-tab="general">通用信息</button>
+        </aside>
+
+        <div class="wx-settings-content">
+          <!-- Tab 1：Herdr 会话模式与连接状态 -->
+          <div id="settings-pane-session" class="wx-settings-pane">
+            <div class="wx-setting-block">
+              <div class="wx-setting-label">连接状态</div>
+              <div class="wx-setting-control">
+                <div id="health-box" class="wx-health-card">检测中...</div>
+                <button type="button" id="btn-recheck-health" class="btn btn-wx-default btn-small">重新检测</button>
+              </div>
+            </div>
+
+            <form id="form-session-config" class="wx-setting-form">
+              <div class="wx-setting-block">
+                <div class="wx-setting-label">会话模式</div>
+                <div class="wx-setting-control">
+                  <label class="wx-radio-row">
+                    <input type="radio" name="cfg-session-mode" value="isolated" />
+                    <div>
+                      <div class="wx-radio-title">独立 Session（isolated）</div>
+                      <div class="wx-radio-desc">通过 <code>--session</code> 与日常终端完全隔离，推荐默认使用</div>
+                    </div>
+                  </label>
+                  <label class="wx-radio-row">
+                    <input type="radio" name="cfg-session-mode" value="shared_default" />
+                    <div>
+                      <div class="wx-radio-title">复用默认 Session（shared_default）</div>
+                      <div class="wx-radio-desc">在现有默认 Herdr 会话中创建或复用专用 Workspace / Tab</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="wx-setting-block" id="cfg-session-name-row">
+                <div class="wx-setting-label">Session 名称</div>
+                <div class="wx-setting-control">
+                  <input id="cfg-session-name" class="wx-input" type="text" placeholder="herdr-bot" />
+                </div>
+              </div>
+
+              <div class="wx-setting-block hidden" id="cfg-shared-container-row">
+                <div class="wx-setting-label">专用容器</div>
+                <div class="wx-setting-control">
+                  <select id="cfg-shared-container" class="wx-input">
+                    <option value="workspace">专用 Workspace（每个 Bot 独占 Tab）</option>
+                    <option value="tab">专用 Tab（Bot 分屏展示）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="wx-setting-block">
+                <div class="wx-setting-label">持久化</div>
+                <div class="wx-setting-control">
+                  <label class="wx-check-row">
+                    <input id="cfg-persist" type="checkbox" checked />
+                    <span>同时将以上会话模式写回配置文件（herder-bot.toml）</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="wx-setting-footer">
+                <button type="submit" class="btn btn-wx-primary">应用并切换</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Tab 2：Bot Profile 管理 -->
+          <div id="settings-pane-bots" class="wx-settings-pane hidden">
+            <div class="wx-settings-subhead">
+              <span>已配置的 Bot（支持一键添加 agy / claude / codex / opencode / pi / omp）</span>
+              <button type="button" id="btn-settings-add-bot" class="btn btn-wx-primary btn-small">+ 添加 Bot</button>
+            </div>
+            <div id="settings-bot-list" class="wx-settings-bot-list"></div>
+          </div>
+
+          <!-- Tab 3：通用只读信息与快捷键 -->
+          <div id="settings-pane-general" class="wx-settings-pane hidden">
+            <div class="wx-setting-block">
+              <div class="wx-setting-label">服务信息</div>
+              <div class="wx-setting-control">
+                <div id="general-info-box" class="wx-kv-list"></div>
+              </div>
+            </div>
+            <div class="wx-setting-block">
+              <div class="wx-setting-label">常用快捷键</div>
+              <div class="wx-setting-control">
+                <div class="wx-kv-list">
+                  <div class="wx-kv-row"><span>发送消息</span><code>Enter</code></div>
+                  <div class="wx-kv-row"><span>换行输入</span><code>Shift + Enter</code></div>
+                  <div class="wx-kv-row"><span>群聊精准呼叫</span><code>输入 @ 触发成员补全</code></div>
+                  <div class="wx-kv-row"><span>多 Bot 并行呼叫</span><code>同一条消息 @bot1 @bot2 或 @all</code></div>
+                  <div class="wx-kv-row"><span>快捷 @ 某成员</span><code>群聊中点击成员头像</code></div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 弹窗 2：一键添加 Bot（支持 6 种工具） -->
-  <div id="modal-add-bot" class="modal-backdrop hidden">
-    <div class="modal modal-wide">
-      <div class="modal-header">
-        <div>
-          <h3>Bot Profile 管理 · 一键添加 Agent</h3>
-          <p class="modal-sub">支持 agy / claude / codex / opencode / pi / omp，点选卡片即可一键添加</p>
-        </div>
-        <button class="icon-btn" data-close-modal="modal-add-bot">✕</button>
+  <!-- 弹窗：Blocked 人工审批确认（Needs You） -->
+  <div id="modal-approval" class="wx-modal-backdrop hidden">
+    <div class="wx-dialog wx-dialog-approval">
+      <div class="wx-window-bar warning">
+        <span>⚠️ Herdr 终端阻塞 · 需要你的确认</span>
+        <button class="wx-close-x" data-close-modal="modal-approval">✕</button>
       </div>
-      <div class="modal-body">
+      <div class="wx-dialog-body">
+        <div class="apr-meta-row">
+          <span id="apr-bot-badge" class="wx-tag">bot</span>
+          <span id="apr-pane-badge" class="mono-tag">pane</span>
+          <span id="apr-subtitle" class="wx-muted-text"></span>
+          <button id="btn-apr-view-term" class="wx-link-btn">查看完整终端</button>
+        </div>
+        <pre id="apr-terminal-snapshot" class="terminal-output compact"></pre>
+        <div class="apr-actions">
+          <button id="btn-apr-enter" class="btn btn-wx-primary">确认放行 (Enter)</button>
+          <button id="btn-apr-down-enter" class="btn btn-wx-primary">下一项确认 (↓ + Enter)</button>
+          <button id="btn-apr-y" class="btn btn-wx-default">确认 (y + Enter)</button>
+          <button id="btn-apr-esc" class="btn btn-danger">取消 (Esc)</button>
+          <button id="btn-apr-n" class="btn btn-wx-default">拒绝 (n + Enter)</button>
+        </div>
+        <div class="apr-custom">
+          <input id="apr-custom-input" class="wx-input" type="text" placeholder="或输入自定义文本/选项后发送并回车..." />
+          <button id="btn-apr-custom-send" class="btn btn-wx-default">发送文本</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：一键添加 Bot -->
+  <div id="modal-add-bot" class="wx-modal-backdrop hidden">
+    <div class="wx-dialog wx-dialog-wide">
+      <div class="wx-window-bar">
+        <span>添加新 Bot</span>
+        <button class="wx-close-x" data-close-modal="modal-add-bot">✕</button>
+      </div>
+      <div class="wx-dialog-body">
+        <div class="wx-muted-text">点选下方任意模板卡片可一键添加，或在表单中自定义 ID 与参数</div>
         <div id="template-grid" class="template-grid"></div>
         <form id="form-add-bot" class="form-grid">
           <div class="form-row">
             <label>工具类型 (kind)</label>
-            <select id="bot-kind-select" required>
+            <select id="bot-kind-select" class="wx-input" required>
               <option value="agy">agy (Lead / Antigravity)</option>
               <option value="opencode">opencode (Coder)</option>
               <option value="omp">omp (Coder)</option>
@@ -205,129 +408,70 @@
           </div>
           <div class="form-row">
             <label>Bot ID（留空自动生成，用于 @呼叫）</label>
-            <input id="bot-id-input" type="text" placeholder="如 coder-pi（小写字母/数字/-/_）" />
+            <input id="bot-id-input" class="wx-input" type="text" placeholder="如 coder-pi（小写字母/数字/-/_）" />
           </div>
           <div class="form-row">
             <label>显示名称</label>
-            <input id="bot-name-input" type="text" placeholder="留空使用默认名称" />
+            <input id="bot-name-input" class="wx-input" type="text" placeholder="留空使用默认名称" />
           </div>
           <div class="form-row">
             <label>角色 (role)</label>
-            <input id="bot-role-input" type="text" placeholder="lead / coder / reviewer" />
+            <input id="bot-role-input" class="wx-input" type="text" placeholder="lead / coder / reviewer" />
           </div>
           <div class="form-row full">
             <label>工作目录 (cwd，留空使用默认目录)</label>
-            <input id="bot-cwd-input" type="text" placeholder="留空继承配置 default_cwd" />
+            <input id="bot-cwd-input" class="wx-input" type="text" placeholder="留空继承配置 default_cwd" />
           </div>
           <div class="form-row full">
             <label>额外 CLI 参数（空格分隔，可选）</label>
-            <input id="bot-args-input" type="text" placeholder="例如：--model sonnet" />
+            <input id="bot-args-input" class="wx-input" type="text" placeholder="例如：--model sonnet" />
           </div>
           <div class="form-row full">
             <label>角色系统提示词 (system_prompt)</label>
-            <textarea id="bot-prompt-input" rows="2" placeholder="留空使用模板默认提示词"></textarea>
+            <textarea id="bot-prompt-input" class="wx-input" rows="2" placeholder="留空使用模板默认提示词"></textarea>
           </div>
           <div class="form-actions full">
-            <button type="button" class="btn btn-ghost" data-close-modal="modal-add-bot">取消</button>
-            <button type="submit" class="btn btn-primary">创建 Bot</button>
+            <button type="button" class="btn btn-wx-default" data-close-modal="modal-add-bot">取消</button>
+            <button type="submit" class="btn btn-wx-primary">确定创建</button>
           </div>
         </form>
       </div>
     </div>
   </div>
 
-  <!-- 弹窗 3：新建群聊 -->
-  <div id="modal-new-group" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-header">
-        <div>
-          <h3>新建群聊</h3>
-          <p class="modal-sub">拉入多个角色 Bot，在群内用 @bot 实现单点或并行协作</p>
+  <!-- 弹窗：微信 PC 风格双栏「发起群聊」 / 「添加群成员」 -->
+  <div id="modal-new-group" class="wx-modal-backdrop hidden">
+    <div class="wx-dialog wx-dialog-picker">
+      <div class="wx-window-bar">
+        <span id="picker-modal-title">发起群聊</span>
+        <button class="wx-close-x" data-close-modal="modal-new-group">✕</button>
+      </div>
+      <form id="form-new-group" class="wx-picker-body">
+        <div class="wx-picker-left">
+          <div class="wx-picker-search">
+            <input id="picker-filter" class="wx-input" type="text" placeholder="搜索 Bot..." />
+          </div>
+          <div id="group-member-picker" class="wx-picker-list"></div>
         </div>
-        <button class="icon-btn" data-close-modal="modal-new-group">✕</button>
-      </div>
-      <div class="modal-body">
-        <form id="form-new-group" class="form-grid">
-          <div class="form-row full">
-            <label>群聊名称</label>
-            <input id="group-name-input" type="text" required placeholder="例如：订单模块重构群" />
+        <div class="wx-picker-right">
+          <div id="picker-group-fields">
+            <div class="form-row">
+              <label>群聊名称</label>
+              <input id="group-name-input" class="wx-input" type="text" placeholder="例如：核心研发群" />
+            </div>
+            <div class="form-row" style="margin-top:10px">
+              <label>工作目录 (cwd，可选)</label>
+              <input id="group-cwd-input" class="wx-input" type="text" placeholder="留空使用默认目录" />
+            </div>
           </div>
-          <div class="form-row full">
-            <label>工作目录 (cwd，可选)</label>
-            <input id="group-cwd-input" type="text" placeholder="留空使用默认目录" />
+          <div class="wx-picker-selected-head">已选择成员 (<span id="picker-selected-count">0</span>)</div>
+          <div id="picker-selected-preview" class="wx-picker-selected-list"></div>
+          <div class="wx-picker-actions">
+            <button type="submit" id="btn-picker-confirm" class="btn btn-wx-primary">完成</button>
+            <button type="button" class="btn btn-wx-default" data-close-modal="modal-new-group">取消</button>
           </div>
-          <div class="form-row full">
-            <label>选择初始群成员</label>
-            <div id="group-member-picker" class="checkbox-list"></div>
-          </div>
-          <div class="form-actions full">
-            <button type="button" class="btn btn-ghost" data-close-modal="modal-new-group">取消</button>
-            <button type="submit" class="btn btn-primary">创建群聊</button>
-          </div>
-        </form>
-      </div>
-    </div>
-  </div>
-
-  <!-- 弹窗 4：群成员管理 -->
-  <div id="modal-members" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-header">
-        <div>
-          <h3>管理群成员</h3>
-          <p id="members-modal-sub" class="modal-sub">动态添加或移除本群 Bot</p>
         </div>
-        <button class="icon-btn" data-close-modal="modal-members">✕</button>
-      </div>
-      <div class="modal-body">
-        <div id="members-manage-list" class="manage-list"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 弹窗 5：Herdr 会话模式配置切换 -->
-  <div id="modal-config" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-header">
-        <div>
-          <h3>Herdr 会话模式配置</h3>
-          <p class="modal-sub">自由切换独立 session 或复用默认 session（新建专用 workspace/tab）</p>
-        </div>
-        <button class="icon-btn" data-close-modal="modal-config">✕</button>
-      </div>
-      <div class="modal-body">
-        <div id="health-box" class="health-box">检测中...</div>
-        <form id="form-session-config" class="form-grid">
-          <div class="form-row full">
-            <label>会话模式 (session_mode)</label>
-            <select id="cfg-session-mode">
-              <option value="isolated">isolated · 独立命名 session（如 --session herdr-bot）</option>
-              <option value="shared_default">shared_default · 复用默认 session（新建专用 workspace/tab）</option>
-            </select>
-          </div>
-          <div class="form-row full" id="cfg-session-name-row">
-            <label>独立 Session 名称 (session_name)</label>
-            <input id="cfg-session-name" type="text" placeholder="herdr-bot" />
-          </div>
-          <div class="form-row full" id="cfg-shared-container-row">
-            <label>复用模式容器 (shared_container)</label>
-            <select id="cfg-shared-container">
-              <option value="workspace">workspace · 专用 Workspace（每个 Bot 独占 Tab）</option>
-              <option value="tab">tab · 专用 Tab（Bot 分屏展示）</option>
-            </select>
-          </div>
-          <div class="form-row full">
-            <label class="inline-check">
-              <input id="cfg-persist" type="checkbox" checked />
-              <span>同步写回配置文件（herder-bot.toml）</span>
-            </label>
-          </div>
-          <div class="form-actions full">
-            <button type="button" class="btn btn-ghost" data-close-modal="modal-config">取消</button>
-            <button type="submit" class="btn btn-primary">应用切换</button>
-          </div>
-        </form>
-      </div>
+      </form>
     </div>
   </div>
 
