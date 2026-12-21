@@ -1,0 +1,44 @@
+id = "shuguangnet.herdr-bot"
+name = "Herder Bot"
+version = "0.1.0"
+min_herdr_version = "0.7.0"
+description = "WeChat-style multi-agent group chat, live terminal drawer, blocked approval push, and popup TUI for Herdr & Herdr App (hc)."
+platforms = ["macos", "linux", "windows"]
+
+[[build]]
+command = ["cargo", "build", "--release"]
+
+[[startup]]
+platforms = ["macos", "linux"]
+command = ["sh", "${HERDR_PLUGIN_ROOT}/scripts/plugin-startup.sh"]
+
+[[panes]]
+id = "chat-popup"
+title = "Herder Bot · 群聊与审批"
+description = "在 Herdr 内以终端弹窗打开 Herder Bot 群聊、私聊与 blocked 审批面板"
+placement = "popup"
+width = "88%"
+height = "86%"
+platforms = ["macos", "linux"]
+command = ["sh", "${HERDR_PLUGIN_ROOT}/scripts/plugin-tui.sh"]
+
+[[actions]]
+id = "open-chat"
+title = "打开 Herder Bot 微信风聊天室"
+description = "以独立桌面窗口或浏览器打开本地 Web 聊天室"
+contexts = ["global", "workspace", "pane"]
+platforms = ["macos", "linux"]
+command = ["sh", "${HERDR_PLUGIN_ROOT}/scripts/open-chat.sh"]
+
+[[actions]]
+id = "restart-daemon"
+title = "重启 Herder Bot 后台服务"
+description = "重启本地 Herder Bot 守护进程"
+contexts = ["global"]
+platforms = ["macos", "linux"]
+command = ["sh", "${HERDR_PLUGIN_ROOT}/scripts/plugin-startup.sh", "--restart"]
+
+[[events]]
+on = "pane.agent_status_changed"
+platforms = ["macos", "linux"]
+command = ["sh", "${HERDR_PLUGIN_ROOT}/scripts/on-agent-status.sh"]

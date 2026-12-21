@@ -1,0 +1,16 @@
+# 将以下片段粘贴到 ~/.config/herdr/config.toml 中，
+# 然后执行 `herdr server reload-config` 即可启用快捷键：
+
+# 在 Herdr 中按 prefix+b 弹出终端版群聊与审批面板 (ratatui popup)
+[[keys.command]]
+key = "prefix+b"
+type = "plugin_pane"
+command = "shuguangnet.herdr-bot.chat-popup"
+description = "打开 Herder Bot 终端群聊与审批弹窗"
+
+# 在 Herdr 中按 prefix+B 打开微信风 Web 聊天室独立窗口
+[[keys.command]]
+key = "prefix+B"
+type = "plugin_action"
+command = "shuguangnet.herdr-bot.open-chat"
+description = "打开 Herder Bot Web 聊天室"
