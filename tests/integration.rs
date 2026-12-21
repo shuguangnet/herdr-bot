@@ -54,10 +54,58 @@ async fn config_file_load_and_runtime_session_mode_switch() {
     assert_eq!(updated.session_mode, SessionMode::SharedDefault);
     assert_eq!(updated.shared_container, SharedContainer::Tab);
 
-    // 从磁盘重新加载验证持久化生效
+    // 从磁盘重新加载验证持久化生效，且不会把临时覆盖的 runtime=mock / port 污染到磁盘原配置
     let (reloaded, _) = AppConfig::load(Some(&cfg_path), &ConfigOverrides::default()).unwrap();
     assert_eq!(reloaded.herdr.session_mode, SessionMode::SharedDefault);
     assert_eq!(reloaded.herdr.shared_container, SharedContainer::Tab);
+    assert_eq!(reloaded.server.port, 3789);
+}
+
+#[tokio::test]
+async fn persist_session_mode_does_not_leak_cli_mock_overrides_to_toml() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("herder-bot.toml");
+    let raw = r#"
+[server]
+host = "127.0.0.1"
+port = 3789
+data_dir = ".herder-bot"
+
+[herdr]
+session_mode = "isolated"
+session_name = "herdr-bot"
+"#;
+    std::fs::write(&cfg_path, raw).unwrap();
+
+    // 模拟以 `--mock --port 3799 --data-dir /tmp/test` 临时启动
+    let overrides = ConfigOverrides {
+        port: Some(3799),
+        data_dir: Some(dir.path().join("tmp-data").to_string_lossy().to_string()),
+        runtime: Some(RuntimeBackend::Mock),
+        ..Default::default()
+    };
+    let (cfg, loaded_path) = AppConfig::load(Some(&cfg_path), &overrides).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    store
+        .seed_defaults(&cfg.bots, &cfg.herdr.default_cwd)
+        .unwrap();
+    let orch = Orchestrator::new(store, cfg, loaded_path, Some(Arc::new(MockHerdrRuntime::new(10))));
+
+    // 持久化切换 session_mode 后，磁盘原文件的 port/data_dir/runtime 不应被污染
+    orch.switch_session_mode(
+        SessionMode::SharedDefault,
+        None,
+        Some(SharedContainer::Workspace),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let (disk_cfg, _) = AppConfig::load(Some(&cfg_path), &ConfigOverrides::default()).unwrap();
+    assert_eq!(disk_cfg.herdr.session_mode, SessionMode::SharedDefault);
+    assert_eq!(disk_cfg.server.port, 3789);
+    assert_eq!(disk_cfg.server.data_dir, ".herder-bot");
+    assert_eq!(disk_cfg.herdr.runtime, RuntimeBackend::Herdr);
 }
 
 #[tokio::test]

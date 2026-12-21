@@ -112,7 +112,35 @@ impl Orchestrator {
 
         if persist_to_file {
             if let Some(ref path) = self.config_path {
-                let toml_str = toml::to_string_pretty(&self.app_config())?;
+                // 仅增量更新配置文件中的会话模式字段，避免将 CLI/ENV 临时覆盖的 port/data_dir/mock 写脏配置
+                let mut doc: toml::Value = if path.exists() {
+                    let existing = fs::read_to_string(path)
+                        .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
+                    toml::from_str(&existing)
+                        .with_context(|| format!("解析原配置文件失败: {}", path.display()))?
+                } else {
+                    toml::Value::try_from(self.app_config())?
+                };
+                if let Some(root) = doc.as_table_mut() {
+                    let herdr_tbl = root
+                        .entry("herdr")
+                        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                    if let Some(tbl) = herdr_tbl.as_table_mut() {
+                        tbl.insert(
+                            "session_mode".into(),
+                            toml::Value::String(updated_herdr.session_mode.as_str().into()),
+                        );
+                        tbl.insert(
+                            "session_name".into(),
+                            toml::Value::String(updated_herdr.session_name.clone()),
+                        );
+                        tbl.insert(
+                            "shared_container".into(),
+                            toml::Value::String(updated_herdr.shared_container.as_str().into()),
+                        );
+                    }
+                }
+                let toml_str = toml::to_string_pretty(&doc)?;
                 fs::write(path, toml_str)
                     .with_context(|| format!("写回配置文件失败: {}", path.display()))?;
             }
@@ -839,7 +867,10 @@ impl Orchestrator {
             )
             .await
         {
-            Ok(out) => extract_incremental_reply(before_snapshot, &out.text),
+            Ok(out) => {
+                let marker = receipt_path.file_name().and_then(|n| n.to_str());
+                extract_incremental_reply(before_snapshot, &out.text, marker)
+            }
             Err(err) => format!("（任务已结束，但读取终端输出失败：{}）", err),
         }
     }
@@ -980,7 +1011,7 @@ fn build_agent_prompt(
 
     parts.push(format!("[当前指令]\n{}", trigger_msg.content));
     parts.push(format!(
-        "[输出回执约定]\n请直接用中文回复用户；若回复较长，也可将完整 Markdown 写入 {} 并在终端输出简短结论。",
+        "[输出回执约定]\n请直接用中文回复用户，并将最终回复正文包裹在 <herder_reply> 和 </herder_reply> 之间（思考过程不要放入标签内）；若回复较长，也可将完整 Markdown 写入 {} 并在终端输出简短结论。",
         receipt_path.display()
     ));
 

@@ -526,7 +526,7 @@ impl HerdrRuntime for HerdrCliRuntime {
         // 2. 分配专用 workspace / tab / pane（全程 --no-focus）
         let (workspace_id, tab_id, pane_id) = self.allocate_shell_pane(cfg, bot, cwd).await?;
 
-        // 3. 启动对应的 CLI Agent
+        // 3. 启动对应的 CLI Agent（新开的 shell 可能仍在执行 .zshrc 初始化，遇到 agent_pane_busy 自动短暂重试）
         let mut args = vec![
             "agent".into(),
             "start".into(),
@@ -543,35 +543,50 @@ impl HerdrRuntime for HerdrCliRuntime {
             args.extend(bot.extra_args.iter().cloned());
         }
 
-        match self.exec_herdr(cfg, &args).await {
-            Ok(resp) => {
-                let status = extract_nested_str(&resp, &["result", "agent", "agent_status"])
-                    .or_else(|| extract_nested_str(&resp, &["result", "agent_status"]))
-                    .map(|s| BotStatus::parse(&s))
-                    .unwrap_or(BotStatus::Idle);
-                Ok(LiveAgentBinding {
-                    agent_name: bot.agent_name.clone(),
-                    pane_id,
-                    workspace_id,
-                    tab_id,
-                    status,
-                })
-            }
-            Err(err) => {
-                let err_str = err.to_string();
-                if err_str.contains("agent_not_ready") || err_str.contains("blocked") {
-                    warn!(bot = %bot.id, "agent start 遇到启动期阻塞确认，将转交 Web 审批弹窗");
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match self.exec_herdr(cfg, &args).await {
+                Ok(resp) => {
+                    let status = extract_nested_str(&resp, &["result", "agent", "agent_status"])
+                        .or_else(|| extract_nested_str(&resp, &["result", "agent_status"]))
+                        .map(|s| BotStatus::parse(&s))
+                        .unwrap_or(BotStatus::Idle);
                     return Ok(LiveAgentBinding {
                         agent_name: bot.agent_name.clone(),
                         pane_id,
                         workspace_id,
                         tab_id,
-                        status: BotStatus::Blocked,
+                        status,
                     });
                 }
-                Err(err)
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if err_str.contains("agent_not_ready") || err_str.contains("blocked") {
+                        warn!(bot = %bot.id, "agent start 遇到启动期阻塞确认，将转交 Web 审批弹窗");
+                        return Ok(LiveAgentBinding {
+                            agent_name: bot.agent_name.clone(),
+                            pane_id,
+                            workspace_id,
+                            tab_id,
+                            status: BotStatus::Blocked,
+                        });
+                    }
+                    if err_str.contains("agent_pane_busy") && attempt < 7 {
+                        debug!(
+                            bot = %bot.id,
+                            pane_id = %pane_id,
+                            attempt = attempt + 1,
+                            "shell 仍在初始化，等待后重试 agent start"
+                        );
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
+        Err(last_err.unwrap_or_else(|| anyhow!("agent start 重试耗尽")))
     }
 
     async fn send_prompt(
@@ -1152,41 +1167,269 @@ pub fn strip_ansi(input: &str) -> String {
     re.replace_all(input, "").replace('\r', "")
 }
 
-/// 从发送前后的终端快照中提取本轮新增输出
-pub fn extract_incremental_reply(before: &str, after: &str) -> String {
+/// 从发送前后的终端快照中提取本轮新增且干净的 Bot 回复
+///
+/// 优先级：
+/// 1. 若提供了本轮 Prompt 中的唯一锚点（如回执文件名），定位其在终端中最后出现的位置，仅截取其后的内容；
+/// 2. 若本轮输出中存在成对的 `<herder_reply>...</herder_reply>`，直接提取最后一对标签内的干净正文；
+/// 3. 否则做弹性窗口增量切分，并清洗交互式 TUI（omp/pi/Claude/Codex/Mock）的底部状态栏、耗时统计、框线及前导思考链。
+pub fn extract_incremental_reply(before: &str, after: &str, prompt_marker: Option<&str>) -> String {
     let clean_before = strip_ansi(before);
     let clean_after = strip_ansi(after);
-
-    let before_lines: Vec<&str> = clean_before.lines().collect();
     let after_lines: Vec<&str> = clean_after.lines().collect();
 
-    // 寻找 before 尾部与 after 的最长重叠锚点
-    let mut overlap_end = 0usize;
-    if !before_lines.is_empty() {
-        let anchor_len = before_lines.len().min(6);
-        let anchor = &before_lines[before_lines.len() - anchor_len..];
-        if let Some(pos) = after_lines.windows(anchor_len).rposition(|w| w == anchor) {
-            overlap_end = pos + anchor_len;
+    // 策略 1：优先定位本轮唯一 Prompt 锚点，彻底剥离启动横幅、历史滚动与 Prompt 回显
+    let mut start_idx: Option<usize> = None;
+    if let Some(marker) = prompt_marker.filter(|m| !m.trim().is_empty()) {
+        if let Some(pos) = after_lines.iter().rposition(|line| line.contains(marker)) {
+            let mut next = pos + 1;
+            // 跳过可能被软折行切到下一行的回执约定尾部
+            while next < after_lines.len()
+                && (after_lines[next].trim().is_empty()
+                    || after_lines[next].contains("并在终端输出简短结论")
+                    || after_lines[next].trim().starts_with("[输出回执约定]"))
+            {
+                next += 1;
+            }
+            start_idx = Some(next);
         }
     }
 
-    let delta = if overlap_end < after_lines.len() {
-        after_lines[overlap_end..].join("\n")
-    } else {
-        clean_after
+    // 策略 2：弹性窗口匹配 before 尾部与 after 的重叠锚点
+    if start_idx.is_none() {
+        let before_lines: Vec<&str> = clean_before.lines().collect();
+        if !before_lines.is_empty() {
+            let max_win = before_lines.len().min(6);
+            for win in (1..=max_win).rev() {
+                let anchor = &before_lines[before_lines.len() - win..];
+                if anchor.iter().all(|l| l.trim().is_empty()) {
+                    continue;
+                }
+                if let Some(pos) = after_lines.windows(win).rposition(|w| w == anchor) {
+                    start_idx = Some(pos + win);
+                    break;
+                }
+            }
+        }
+    }
+
+    let raw_slice = match start_idx {
+        Some(idx) if idx < after_lines.len() => &after_lines[idx..],
+        Some(_) => &[][..],
+        None => &after_lines[..],
     };
 
-    let filtered: Vec<&str> = delta
-        .lines()
+    // 优先提取 `<herder_reply>...</herder_reply>` 定界正文（过滤掉 Prompt 说明回显）
+    let joined_raw = raw_slice.join("\n");
+    if let Some(tagged) = extract_tagged_reply(&joined_raw) {
+        return tagged;
+    }
+
+    // 剥离显式 <think>...</think> 思考块
+    let without_think = strip_think_blocks(&joined_raw);
+    let lines: Vec<&str> = without_think.lines().collect();
+
+    // 剥离尾部 TUI 输入提示框、耗时统计行与状态栏
+    let mut end = lines.len();
+    while end > 0 && is_tui_footer_noise(lines[end - 1]) {
+        end -= 1;
+    }
+
+    // 过滤中间过程噪音行（Mock 日志、纯框线、散落的耗时/状态栏）
+    let mut filtered: Vec<&str> = lines[..end]
+        .iter()
+        .copied()
         .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.starts_with("$ prompt>")
+                && t != "... processing in mock agent ..."
+                && !is_box_rule_line(t)
+                && !is_tui_footer_noise(t)
+        })
         .collect();
+
+    // 剥离前导思考链行（如 omp/pi 打印在正式回复上方的英文元分析独白）
+    strip_leading_thinking(&mut filtered);
 
     if filtered.is_empty() {
         "（Bot 已完成执行，但终端暂无新增文本输出，可点开右侧实时终端查看完整画面。）".into()
     } else {
         filtered.join("\n")
     }
+}
+
+fn extract_tagged_reply(text: &str) -> Option<String> {
+    let close_tag = "</herder_reply>";
+    let open_tag = "<herder_reply>";
+    let close_idx = text.rfind(close_tag)?;
+    let before_close = &text[..close_idx];
+    let open_idx = before_close.rfind(open_tag)?;
+    let inner = before_close[open_idx + open_tag.len()..].trim();
+    // 排除 Prompt 说明本身被误匹配（如 "和 "）
+    if inner.is_empty() || inner == "和" || inner.contains("包裹最终回复正文") {
+        return None;
+    }
+    let cleaned: Vec<&str> = inner
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !is_tui_footer_noise(l))
+        .collect();
+    let result = cleaned.join("\n").trim().to_string();
+    if result.is_empty() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+fn strip_think_blocks(input: &str) -> String {
+    let re = Regex::new(r"(?is)<think>.*?</think>").unwrap();
+    re.replace_all(input, "").into_owned()
+}
+
+fn strip_leading_thinking(lines: &mut Vec<&str>) {
+    // 只有当剥离后仍然保留实质正文行时才移除前导思考链，避免误伤全英文正文
+    let mut idx = 0;
+    while idx < lines.len() {
+        let t = lines[idx].trim();
+        let remaining = &lines[idx + 1..];
+        if remaining.is_empty() {
+            break;
+        }
+        if is_explicit_thinking_header(t) || is_english_cot_monologue(t, remaining) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if idx > 0 {
+        lines.drain(..idx);
+    }
+}
+
+fn is_explicit_thinking_header(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low == "thinking"
+        || low == "thinking..."
+        || low == "thinking:"
+        || low.starts_with("thought for ")
+        || trimmed.starts_with("💭")
+        || trimmed.starts_with("▸ Thinking")
+        || trimmed.starts_with("▾ Thinking")
+}
+
+/// 识别 omp/pi 等 Agent 在正文上方打印的英文内部思考独白（如 "The user is asking ... / No tools needed. Just answer."）
+fn is_english_cot_monologue(trimmed: &str, remaining: &[&str]) -> bool {
+    // 必须主要是 ASCII 英文句子，避免误删中文正文
+    let has_cjk = trimmed.chars().any(is_cjk_char);
+    if has_cjk {
+        // 允许像 `The user is asking "@coder-omp 在吗" - just checking...` 这样引号里带少量中文原话的英文思考句
+        let low = trimmed.to_ascii_lowercase();
+        let starts_meta = [
+            "the user is asking",
+            "the user says",
+            "the user wants",
+            "the user just",
+            "user is asking",
+            "user says",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p));
+        if !starts_meta {
+            return false;
+        }
+    }
+
+    let low = trimmed.to_ascii_lowercase();
+    let cot_prefixes = [
+        "the user is asking",
+        "the user says",
+        "the user wants",
+        "the user just",
+        "user is asking",
+        "this is a simple",
+        "this is just a",
+        "no task to do",
+        "no tools needed",
+        "no tool needed",
+        "i should respond",
+        "i should reply",
+        "i should answer",
+        "i will respond",
+        "i'll respond",
+        "just answer",
+        "just reply",
+        "let me check",
+        "let me respond",
+        "let's respond",
+    ];
+    let looks_like_cot = cot_prefixes.iter().any(|p| low.starts_with(p))
+        || (low.contains("i should respond") && low.contains("in chinese"))
+        || (low.contains("no tools needed") && low.contains("just answer"));
+
+    if !looks_like_cot {
+        return false;
+    }
+
+    // 确认后面存在非思考的实质正文（例如含中文，或不匹配 CoT 前缀的回答行）
+    remaining.iter().any(|r| {
+        let rt = r.trim();
+        !rt.is_empty() && (rt.chars().any(is_cjk_char) || !cot_prefixes.iter().any(|p| rt.to_ascii_lowercase().starts_with(p)))
+    })
+}
+
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+fn is_box_rule_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.chars().count() >= 8
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '─' | '━' | '═' | '-' | '_'))
+}
+
+fn is_tui_footer_noise(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || is_box_rule_line(t) {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+
+    // omp / pi 单轮耗时与 token 费用统计行：例如 `⏱ 4.7s · 12K tok · <$0.01 this turn`
+    if t.starts_with('⏱')
+        || (low.contains(" tok") && (low.contains("this turn") || t.contains('$')))
+        || (low.contains("tokens") && low.contains("cost"))
+    {
+        return true;
+    }
+
+    // omp / pi 底部模型/目录/git/context 进度条状态栏：例如 `π > ◉ DeepSeek V4.1 Flash · ... 📁 ... ⑂ ... ▶─1%───`
+    if t.starts_with("π >")
+        || t.starts_with("π ")
+        || (t.contains('📁') && (t.contains('⑂') || t.contains("▶─") || t.contains('◉')))
+        || (t.contains("▶─") && t.contains("───"))
+    {
+        return true;
+    }
+
+    // Claude / Codex / OpenCode / AGY 等 TUI 底部待输入行和模式栏
+    if t == "❯"
+        || t == "›"
+        || t.starts_with("❯\u{a0}")
+        || (t.starts_with("❯ ") && (t.contains("send a message") || t.contains("Try \"")))
+        || low.contains("shift+tab to cycle")
+        || low.contains("for shortcuts")
+        || low.contains("? for help")
+        || low.contains("esc to interrupt")
+        || t.starts_with("⏵⏵")
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1197,8 +1440,85 @@ mod tests {
     fn incremental_reply_strips_ansi_and_extracts_delta() {
         let before = "line1\nline2\nready >";
         let after = "line1\nline2\nready >\n\x1b[32mDone:\x1b[0m all tests passed\n";
-        let delta = extract_incremental_reply(before, after);
+        let delta = extract_incremental_reply(before, after, None);
         assert_eq!(delta, "Done: all tests passed");
+    }
+
+    #[test]
+    fn incremental_reply_extracts_herder_reply_tag_cleanly() {
+        let after = concat!(
+            "The user is asking something.\n",
+            "No tools needed.\n",
+            "<herder_reply>\n",
+            "在。@coder-omp 在线，有任务直接说。\n",
+            "</herder_reply>\n",
+            "⏱ 4.7s · 12K tok · <$0.01 this turn\n",
+            "π > ◉ DeepSeek V4.1 Flash · routing group > 📁 ~/herder_bot > ⑂ main *6 > $0.00 ▶─1%───────────┃───────────1M─\n"
+        );
+        let delta = extract_incremental_reply("", after, None);
+        assert_eq!(delta, "在。@coder-omp 在线，有任务直接说。");
+    }
+
+    #[test]
+    fn incremental_reply_cleans_omp_thinking_and_footer_without_tags() {
+        let after = concat!(
+            "The user is asking \"@coder-omp 在吗\" - just checking if I'm present. This is a simple presence check in a group chat.\n",
+            "No task to do. I should respond briefly in Chinese confirming I'm here.\n",
+            "No tools needed. Just answer.\n",
+            "在。@coder-omp 在线，有任务直接说。\n",
+            "⏱ 4.7s · 12K tok · <$0.01 this turn\n",
+            "π > ◉ DeepSeek V4.1 Flash · routing group > 📁 ~/herder_bot > ⑂ main *6 > $0.00 ▶─1%───────────────────┃───────────1M─\n"
+        );
+        let delta = extract_incremental_reply("", after, None);
+        assert_eq!(delta, "在。@coder-omp 在线，有任务直接说。");
+    }
+
+    #[test]
+    fn incremental_reply_preserves_legitimate_english_answer() {
+        let after = "All 22 tests passed successfully.\nNo regressions found in src/herdr.rs.\n";
+        let delta = extract_incremental_reply("", after, None);
+        assert_eq!(
+            delta,
+            "All 22 tests passed successfully.\nNo regressions found in src/herdr.rs."
+        );
+    }
+
+    #[test]
+    fn incremental_reply_uses_prompt_marker_and_strips_claude_tui_noise() {
+        let before = "zsh warning\nfastfetch\n❯ Try \"help\"\n──────────";
+        let after = concat!(
+            "zsh warning\n",
+            "fastfetch\n",
+            "❯ [角色设定]\n",
+            "  你是审查员\n",
+            "  [当前指令]\n",
+            "  你好\n",
+            "  [输出回执约定]\n",
+            "  写入 /tmp/rev-claude-abc12345.md 并在终端输出简短结论。\n\n",
+            "你好！我是 Reviewer (Claude)，随时可以帮你审查代码。\n",
+            "────────────────────────────────────────\n",
+            "❯\u{a0}Once fixed, send a message\n",
+            "────────────────────────────────────────\n",
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · /effort\n"
+        );
+        let delta = extract_incremental_reply(before, after, Some("rev-claude-abc12345.md"));
+        assert_eq!(
+            delta,
+            "你好！我是 Reviewer (Claude)，随时可以帮你审查代码。"
+        );
+    }
+
+    #[test]
+    fn incremental_reply_filters_mock_progress_noise() {
+        let before = "Reviewer (Claude) > ready for prompt.";
+        let after = concat!(
+            "Reviewer (Claude) > ready for prompt.\n",
+            "$ prompt> [当前指令] 你好\n",
+            "... processing in mock agent ...\n",
+            "[hb-rev-claude] 收到并处理完成：你好\n"
+        );
+        let delta = extract_incremental_reply(before, after, None);
+        assert_eq!(delta, "[hb-rev-claude] 收到并处理完成：你好");
     }
 
     #[test]
