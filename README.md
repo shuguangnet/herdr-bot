@@ -109,8 +109,57 @@ HERDER_BOT_SESSION_MODE=shared_default HERDER_BOT_SHARED_CONTAINER=workspace car
 
 ## 运行测试
 
-包含配置解析校验、消息路由（DM / 多 Bot 并行 `@mention` / `@all` / 邮箱与代码块过滤）、增量终端输出清洗、以及并行派发与 `blocked` 审批放行的端到端集成测试：
+包含配置解析校验、消息路由（DM / 多 Bot 并行 `@mention` / `@all` / 邮箱与代码块过滤）、增量终端输出清洗（含 `omp/pi` 思考链与底部状态栏剥离）、`hc` JSON 解析、`ratatui` TUI 渲染、以及并行派发与 `blocked` 事件即时回调的端到端集成测试：
 
 ```bash
 cargo test
+```
+
+---
+
+## Herdr 插件集成（方案 A + 方案 B）
+
+本仓库根目录已提供标准 [herdr-plugin.toml](herdr-plugin.toml) 清单，支持本地链接或直接从 GitHub 安装到 Herdr 0.9+：
+
+```bash
+# 方式 1：本地仓库开发链接
+herdr plugin link /Users/liushuguang/herder_bot
+
+# 方式 2：从 GitHub 直接安装
+herdr plugin install shuguangnet/herdr-bot
+```
+
+### 插件自带能力
+- **后台自启（`[[startup]]`）**：Herdr 启动时自动拉起 `herder-bot` 守护进程（数据隔离在插件状态目录）。
+- **事件实时推送（`[[events]]`）**：订阅 `pane.agent_status_changed`，当任意 Agent 进入 `blocked` 状态时，直接调用 `herder-bot notify-event` 回调 `POST /api/events/herdr`，零延迟在 Web 与 TUI 中弹出确认审批窗。
+- **终端 Popup 群聊与审批面板（`[[panes]]`）**：通过 `herder-bot tui`（基于 `ratatui`）在 Herdr 内以 `88% × 86%` 浮窗直接群聊、查看实时终端并一键放行 `blocked` 审批。
+- **快捷 Action（`[[actions]]`）**：命令面板一键打开微信风 Web 聊天室独立桌面窗（`open-chat`）或重启守护服务（`restart-daemon`）。
+
+### 配置 Herdr 快捷键
+
+将 [plugin-keybindings.example.toml](plugin-keybindings.example.toml) 中的片段加入 `~/.config/herdr/config.toml` 后执行 `herdr server reload-config`：
+
+```toml
+[[keys.command]]
+key = "prefix+b"
+type = "plugin_pane"
+command = "shuguangnet.herdr-bot.chat-popup"
+description = "打开 Herder Bot 终端群聊与审批弹窗"
+
+[[keys.command]]
+key = "prefix+B"
+type = "plugin_action"
+command = "shuguangnet.herdr-bot.open-chat"
+description = "打开 Herder Bot Web 聊天室"
+```
+
+### 独立运行终端 TUI 与双后端切换（Herdr 0.9 / Herdr App `hc`）
+
+```bash
+# 在任意终端直接打开 ratatui 群聊与审批面板
+cargo run --release -- tui --url http://127.0.0.1:3789
+
+# 使用 Herdr App / Herdr Core (`hc`) 后端启动服务
+cargo run --release -- --hc
+# 或在 Web 设置页 →「会话与连接」中一键切换 Herdr 0.9 (herdr) / Herdr App (hc)
 ```

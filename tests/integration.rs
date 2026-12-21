@@ -313,3 +313,101 @@ async fn group_member_management_and_routing_hint_via_http_api() {
     let msgs = orch.store.list_messages(&room_id, 20).unwrap();
     assert!(msgs.iter().any(|m| m.sender_type == SenderType::System && m.content.contains("@lead")));
 }
+
+#[tokio::test]
+async fn herdr_blocked_event_callback_pushes_approval_immediately() {
+    let (orch, _dir) = build_test_orchestrator(10);
+    // 预先给 rev-claude 绑定一个 pane_id
+    orch.store
+        .update_bot_binding("rev-claude", Some("w1:p9"), Some("w1"), Some("w1:t2"), BotStatus::Working)
+        .unwrap();
+
+    let mut rx = orch.subscribe();
+    let app = build_router(Arc::clone(&orch));
+
+    // 模拟 Herdr 插件钩子收到 pane.agent_status_changed -> blocked 后回调本地 API
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/events/herdr")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "event": "pane.agent_status_changed",
+                "pane_id": "w1:p9",
+                "workspace_id": "w1",
+                "agent_status": "blocked",
+                "terminal_snapshot": "Trust this folder? [y/N]"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["outcome"]["matched_bot_id"], "rev-claude");
+    assert!(parsed["outcome"]["approval_id"].as_str().is_some());
+
+    // 确认 WebSocket 广播中立刻收到了 ApprovalRequired 事件
+    let mut saw_approval_ws = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let herder_bot::models::WsEvent::ApprovalRequired { approval } = evt {
+            assert_eq!(approval.bot_id, "rev-claude");
+            assert!(approval.terminal_snapshot.contains("Trust this folder?"));
+            saw_approval_ws = true;
+        }
+    }
+    assert!(saw_approval_ws, "未通过 WebSocket 立即推送 ApprovalRequired");
+
+    // 后续收到 idle 事件时应自动关闭 pending 审批
+    let req_idle = Request::builder()
+        .method("POST")
+        .uri("/api/events/herdr")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "event": "pane.agent_status_changed",
+                "pane_id": "w1:p9",
+                "agent_status": "idle"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_idle = app.clone().oneshot(req_idle).await.unwrap();
+    assert_eq!(resp_idle.status(), StatusCode::OK);
+    assert!(orch.store.list_approvals(true).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn runtime_switch_between_herdr_and_hc_via_api() {
+    let (orch, _dir) = build_test_orchestrator(10);
+    let cfg_path = orch.config_path.clone().unwrap();
+    let app = build_router(Arc::clone(&orch));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/config/session-mode")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "runtime": "hc",
+                "session_mode": "isolated",
+                "persist": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["herdr"]["runtime"], "hc");
+    assert_eq!(parsed["health"]["runtime"], "hc");
+
+    let (disk_cfg, _) = AppConfig::load(Some(&cfg_path), &ConfigOverrides::default()).unwrap();
+    assert_eq!(disk_cfg.herdr.runtime, RuntimeBackend::Hc);
+}
