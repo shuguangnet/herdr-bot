@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Herder Bot · 多 Agent 协作聊天室</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><rect width='36' height='36' rx='10' fill='%234f46e5'/><text x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='15'>HB</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 左侧会话与 Bot 侧边栏 -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-logo">HB</div>
+          <div class="brand-meta">
+            <h1>Herder Bot</h1>
+            <button id="session-pill" class="session-pill" title="点击查看或切换 Herdr 会话模式">
+              <span class="dot"></span>
+              <span id="session-pill-text">连接中...</span>
+            </button>
+          </div>
+        </div>
+        <button id="approval-bell" class="approval-bell hidden" title="有 Agent 阻塞等待确认">
+          <span>待确认</span>
+          <span id="approval-count" class="badge">0</span>
+        </button>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="btn-new-group" class="btn btn-primary">+ 新建群聊</button>
+        <button id="btn-add-bot" class="btn btn-secondary">+ 添加 Bot</button>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="sidebar-filter" type="text" placeholder="搜索群聊或 Bot..." />
+      </div>
+
+      <div class="sidebar-scroll">
+        <section class="nav-section">
+          <div class="nav-section-title">
+            <span>群聊 · Groups</span>
+            <span id="group-count" class="count">0</span>
+          </div>
+          <div id="group-list" class="nav-list"></div>
+        </section>
+
+        <section class="nav-section">
+          <div class="nav-section-title">
+            <span>单聊 &amp; Bots · DM</span>
+            <span id="bot-count" class="count">0</span>
+          </div>
+          <div id="dm-list" class="nav-list"></div>
+        </section>
+      </div>
+
+      <div class="sidebar-footer">
+        <span id="ws-status" class="ws-status">WS 连接中...</span>
+        <button id="btn-open-config" class="link-btn">会话配置</button>
+      </div>
+    </aside>
+
+    <!-- 中间主聊天区 -->
+    <main class="chat-main">
+      <header class="chat-header">
+        <div class="chat-title-wrap">
+          <div class="chat-title-row">
+            <h2 id="chat-title">请选择会话</h2>
+            <span id="chat-kind-badge" class="kind-badge">GROUP</span>
+          </div>
+          <div id="chat-subtitle" class="chat-subtitle">点击左侧群聊或 Bot 开始对话</div>
+        </div>
+        <div class="chat-header-actions">
+          <button id="btn-manage-members" class="btn btn-ghost hidden">群成员</button>
+          <button id="btn-toggle-terminal" class="btn btn-ghost">实时终端</button>
+        </div>
+      </header>
+
+      <!-- 群成员快捷提及条 -->
+      <div id="member-bar" class="member-bar hidden"></div>
+
+      <!-- 并行执行进度条 -->
+      <div id="dispatch-bar" class="dispatch-bar hidden"></div>
+
+      <!-- 消息流 -->
+      <div id="message-list" class="message-list"></div>
+
+      <!-- 输入区（含 @ 自动补全弹层） -->
+      <footer class="composer-wrap">
+        <div id="mention-popover" class="mention-popover hidden"></div>
+        <div class="composer-box">
+          <textarea
+            id="composer-input"
+            rows="2"
+            placeholder="输入消息… 群聊中使用 @bot 精准呼叫，支持同一条消息 @多个Bot 并行协作（Enter 发送，Shift+Enter 换行）"
+          ></textarea>
+          <div class="composer-toolbar">
+            <div class="composer-hints">
+              <button id="btn-insert-all" class="chip-btn hidden">@all 全员</button>
+              <span class="hint-text" id="composer-hint">单聊直达 · 群聊输入 @ 触发补全</span>
+            </div>
+            <button id="btn-send" class="btn btn-primary">发送</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- 右侧实时 Herdr 终端抽屉 -->
+    <aside id="terminal-drawer" class="terminal-drawer hidden">
+      <div class="terminal-header">
+        <div>
+          <div class="terminal-title-row">
+            <span class="term-icon">&gt;_</span>
+            <h3 id="term-bot-name">实时终端</h3>
+            <span id="term-status-badge" class="status-pill offline">offline</span>
+          </div>
+          <div id="term-meta" class="terminal-meta">未选择 Bot</div>
+        </div>
+        <button id="btn-close-terminal" class="icon-btn" title="关闭终端抽屉">✕</button>
+      </div>
+
+      <div class="terminal-controls">
+        <select id="term-source">
+          <option value="recent-unwrapped">完整输出 (recent-unwrapped)</option>
+          <option value="visible">当前屏幕 (visible)</option>
+        </select>
+        <button id="btn-term-start" class="btn btn-small btn-secondary">启动 Bot</button>
+        <button id="btn-term-refresh" class="btn btn-small btn-ghost">刷新</button>
+        <button id="btn-term-stop" class="btn btn-small btn-danger">Ctrl+C</button>
+      </div>
+
+      <pre id="terminal-output" class="terminal-output">请选择一个 Bot 查看实时 Herdr 终端输出…</pre>
+
+      <div class="terminal-keys">
+        <div class="quick-keys">
+          <button class="key-btn" data-keys="enter">Enter</button>
+          <button class="key-btn" data-keys="y,enter">y + Enter</button>
+          <button class="key-btn" data-keys="n,enter">n + Enter</button>
+          <button class="key-btn" data-keys="esc">Esc</button>
+          <button class="key-btn" data-keys="ctrl+c">Ctrl+C</button>
+        </div>
+        <div class="term-input-row">
+          <input id="term-text-input" type="text" placeholder="向终端发送文本并回车..." />
+          <button id="btn-term-send-text" class="btn btn-small btn-primary">发送</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- 弹窗 1：Blocked 人工审批确认（Needs You） -->
+  <div id="modal-approval" class="modal-backdrop hidden">
+    <div class="modal modal-approval">
+      <div class="modal-header warning">
+        <div>
+          <h3>⚠️ Herdr 终端阻塞 · 需要你的确认</h3>
+          <p id="apr-subtitle" class="modal-sub">Bot 正在等待审批或交互输入</p>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-approval">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="apr-meta-row">
+          <span id="apr-bot-badge" class="kind-badge">bot</span>
+          <span id="apr-pane-badge" class="mono-tag">pane</span>
+          <button id="btn-apr-view-term" class="link-btn">在右侧打开完整终端</button>
+        </div>
+        <pre id="apr-terminal-snapshot" class="terminal-output compact"></pre>
+        <div class="apr-actions">
+          <button id="btn-apr-enter" class="btn btn-primary">确认放行 (Enter)</button>
+          <button id="btn-apr-y" class="btn btn-success">确认 (y + Enter)</button>
+          <button id="btn-apr-esc" class="btn btn-danger">取消 (Esc)</button>
+          <button id="btn-apr-n" class="btn btn-secondary">拒绝 (n + Enter)</button>
+        </div>
+        <div class="apr-custom">
+          <input id="apr-custom-input" type="text" placeholder="或输入自定义文本/选项后发送并回车..." />
+          <button id="btn-apr-custom-send" class="btn btn-secondary">发送文本</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：一键添加 Bot（支持 6 种工具） -->
+  <div id="modal-add-bot" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3>Bot Profile 管理 · 一键添加 Agent</h3>
+          <p class="modal-sub">支持 agy / claude / codex / opencode / pi / omp，点选卡片即可一键添加</p>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-add-bot">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="template-grid" class="template-grid"></div>
+        <form id="form-add-bot" class="form-grid">
+          <div class="form-row">
+            <label>工具类型 (kind)</label>
+            <select id="bot-kind-select" required>
+              <option value="agy">agy (Lead / Antigravity)</option>
+              <option value="opencode">opencode (Coder)</option>
+              <option value="omp">omp (Coder)</option>
+              <option value="pi">pi (Coder)</option>
+              <option value="codex">codex (Reviewer)</option>
+              <option value="claude">claude (Reviewer)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Bot ID（留空自动生成，用于 @呼叫）</label>
+            <input id="bot-id-input" type="text" placeholder="如 coder-pi（小写字母/数字/-/_）" />
+          </div>
+          <div class="form-row">
+            <label>显示名称</label>
+            <input id="bot-name-input" type="text" placeholder="留空使用默认名称" />
+          </div>
+          <div class="form-row">
+            <label>角色 (role)</label>
+            <input id="bot-role-input" type="text" placeholder="lead / coder / reviewer" />
+          </div>
+          <div class="form-row full">
+            <label>工作目录 (cwd，留空使用默认目录)</label>
+            <input id="bot-cwd-input" type="text" placeholder="留空继承配置 default_cwd" />
+          </div>
+          <div class="form-row full">
+            <label>额外 CLI 参数（空格分隔，可选）</label>
+            <input id="bot-args-input" type="text" placeholder="例如：--model sonnet" />
+          </div>
+          <div class="form-row full">
+            <label>角色系统提示词 (system_prompt)</label>
+            <textarea id="bot-prompt-input" rows="2" placeholder="留空使用模板默认提示词"></textarea>
+          </div>
+          <div class="form-actions full">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-add-bot">取消</button>
+            <button type="submit" class="btn btn-primary">创建 Bot</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3：新建群聊 -->
+  <div id="modal-new-group" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>新建群聊</h3>
+          <p class="modal-sub">拉入多个角色 Bot，在群内用 @bot 实现单点或并行协作</p>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-new-group">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="form-new-group" class="form-grid">
+          <div class="form-row full">
+            <label>群聊名称</label>
+            <input id="group-name-input" type="text" required placeholder="例如：订单模块重构群" />
+          </div>
+          <div class="form-row full">
+            <label>工作目录 (cwd，可选)</label>
+            <input id="group-cwd-input" type="text" placeholder="留空使用默认目录" />
+          </div>
+          <div class="form-row full">
+            <label>选择初始群成员</label>
+            <div id="group-member-picker" class="checkbox-list"></div>
+          </div>
+          <div class="form-actions full">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-new-group">取消</button>
+            <button type="submit" class="btn btn-primary">创建群聊</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 4：群成员管理 -->
+  <div id="modal-members" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>管理群成员</h3>
+          <p id="members-modal-sub" class="modal-sub">动态添加或移除本群 Bot</p>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-members">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="members-manage-list" class="manage-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 5：Herdr 会话模式配置切换 -->
+  <div id="modal-config" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>Herdr 会话模式配置</h3>
+          <p class="modal-sub">自由切换独立 session 或复用默认 session（新建专用 workspace/tab）</p>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-config">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="health-box" class="health-box">检测中...</div>
+        <form id="form-session-config" class="form-grid">
+          <div class="form-row full">
+            <label>会话模式 (session_mode)</label>
+            <select id="cfg-session-mode">
+              <option value="isolated">isolated · 独立命名 session（如 --session herdr-bot）</option>
+              <option value="shared_default">shared_default · 复用默认 session（新建专用 workspace/tab）</option>
+            </select>
+          </div>
+          <div class="form-row full" id="cfg-session-name-row">
+            <label>独立 Session 名称 (session_name)</label>
+            <input id="cfg-session-name" type="text" placeholder="herdr-bot" />
+          </div>
+          <div class="form-row full" id="cfg-shared-container-row">
+            <label>复用模式容器 (shared_container)</label>
+            <select id="cfg-shared-container">
+              <option value="workspace">workspace · 专用 Workspace（每个 Bot 独占 Tab）</option>
+              <option value="tab">tab · 专用 Tab（Bot 分屏展示）</option>
+            </select>
+          </div>
+          <div class="form-row full">
+            <label class="inline-check">
+              <input id="cfg-persist" type="checkbox" checked />
+              <span>同步写回配置文件（herder-bot.toml）</span>
+            </label>
+          </div>
+          <div class="form-actions full">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-config">取消</button>
+            <button type="submit" class="btn btn-primary">应用切换</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
