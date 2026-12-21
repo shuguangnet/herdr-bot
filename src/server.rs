@@ -10,9 +10,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{builtin_templates, SessionMode, SharedContainer};
+use crate::config::{builtin_templates, RuntimeBackend, SessionMode, SharedContainer};
 use crate::models::{BotKind, RoomKind, SenderType, WsEvent};
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{HerdrEventCallback, Orchestrator};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
@@ -45,6 +45,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/approvals", get(api_list_approvals))
         .route("/api/approvals/{id}/resolve", post(api_resolve_approval))
+        .route("/api/events/herdr", post(api_herdr_event))
         .with_state(state)
 }
 
@@ -109,6 +110,7 @@ struct SwitchSessionModeRequest {
     session_mode: String,
     session_name: Option<String>,
     shared_container: Option<String>,
+    runtime: Option<String>,
     #[serde(default)]
     persist: bool,
 }
@@ -124,9 +126,15 @@ async fn api_switch_session_mode(
         }
         _ => None,
     };
+    let runtime_override = match req.runtime {
+        Some(ref r) if !r.trim().is_empty() => {
+            Some(RuntimeBackend::parse(r).map_err(ApiError::bad_request)?)
+        }
+        _ => None,
+    };
 
     let updated = state
-        .switch_session_mode(mode, req.session_name, container, req.persist)
+        .switch_runtime_and_session(mode, req.session_name, container, runtime_override, req.persist)
         .await
         .map_err(ApiError::internal)?;
     let health = state.health().await;
@@ -537,6 +545,17 @@ async fn api_resolve_approval(
         .await
         .map_err(ApiError::bad_request)?;
     Ok(Json(json!({ "approval": approval })))
+}
+
+async fn api_herdr_event(
+    State(state): State<AppState>,
+    Json(payload): Json<HerdrEventCallback>,
+) -> Result<Json<Value>, ApiError> {
+    let outcome = state
+        .handle_herdr_status_event(payload)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "ok": true, "outcome": outcome })))
 }
 
 #[derive(Debug, Serialize)]

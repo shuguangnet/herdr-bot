@@ -267,6 +267,26 @@
 
             <form id="form-session-config" class="wx-setting-form">
               <div class="wx-setting-block">
+                <div class="wx-setting-label">运行后端</div>
+                <div class="wx-setting-control">
+                  <label class="wx-radio-row">
+                    <input type="radio" name="cfg-runtime" value="herdr" />
+                    <div>
+                      <div class="wx-radio-title">Herdr 0.9（herdr）</div>
+                      <div class="wx-radio-desc">使用 <code>herdr</code> CLI 管理独立或默认会话中的 Workspace / Tab / Pane</div>
+                    </div>
+                  </label>
+                  <label class="wx-radio-row">
+                    <input type="radio" name="cfg-runtime" value="hc" />
+                    <div>
+                      <div class="wx-radio-title">Herdr App / Core（hc）</div>
+                      <div class="wx-radio-desc">直接对接新版 Herdr App 底层 <code>hc</code> 终端引擎</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="wx-setting-block" id="cfg-session-mode-block">
                 <div class="wx-setting-label">会话模式</div>
                 <div class="wx-setting-control">
                   <label class="wx-radio-row">

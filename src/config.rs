@@ -66,7 +66,11 @@ impl SharedContainer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeBackend {
+    /// Herdr 0.9+ CLI (`herdr`)
     Herdr,
+    /// Herdr App / Herdr Core CLI (`hc`)
+    Hc,
+    /// 内置 Mock 运行时（离线测试 / 演示）
     Mock,
 }
 
@@ -74,6 +78,7 @@ impl RuntimeBackend {
     pub fn as_str(&self) -> &'static str {
         match self {
             RuntimeBackend::Herdr => "herdr",
+            RuntimeBackend::Hc => "hc",
             RuntimeBackend::Mock => "mock",
         }
     }
@@ -81,8 +86,12 @@ impl RuntimeBackend {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "herdr" => Ok(RuntimeBackend::Herdr),
+            "hc" | "herdr_app" | "herdr-app" | "core" => Ok(RuntimeBackend::Hc),
             "mock" => Ok(RuntimeBackend::Mock),
-            other => bail!("无效的 runtime '{}'，仅支持 'herdr' 或 'mock'", other),
+            other => bail!(
+                "无效的 runtime '{}'，仅支持 'herdr'、'hc' 或 'mock'",
+                other
+            ),
         }
     }
 }
@@ -131,6 +140,8 @@ impl Default for ServerConfig {
 pub struct HerdrConfig {
     #[serde(default = "default_herdr_binary")]
     pub binary: String,
+    #[serde(default = "default_hc_binary")]
+    pub hc_binary: String,
     #[serde(default = "default_session_mode")]
     pub session_mode: SessionMode,
     #[serde(default = "default_session_name")]
@@ -159,6 +170,7 @@ impl Default for HerdrConfig {
     fn default() -> Self {
         Self {
             binary: default_herdr_binary(),
+            hc_binary: default_hc_binary(),
             session_mode: default_session_mode(),
             session_name: default_session_name(),
             auto_start_server: true,
@@ -317,6 +329,9 @@ impl AppConfig {
         }
         if self.herdr.binary.trim().is_empty() {
             bail!("herdr.binary 不能为空");
+        }
+        if self.herdr.hc_binary.trim().is_empty() {
+            bail!("herdr.hc_binary 不能为空");
         }
         if self.herdr.session_mode == SessionMode::Isolated
             && self.herdr.session_name.trim().is_empty()
@@ -492,7 +507,13 @@ fn default_data_dir() -> String {
     ".herder-bot".into()
 }
 fn default_herdr_binary() -> String {
-    "herdr".into()
+    env::var("HERDR_BIN_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "herdr".into())
+}
+fn default_hc_binary() -> String {
+    "hc".into()
 }
 fn default_session_mode() -> SessionMode {
     SessionMode::Isolated

@@ -1043,6 +1043,9 @@ function renderSettingsModalData() {
   box.className = `wx-health-card ${state.health.ok ? "ok" : "warn"}`;
   box.textContent = `${state.health.detail}（当前目标：${state.health.session_target}，运行时：${state.health.runtime}）`;
 
+  document.querySelectorAll('input[name="cfg-runtime"]').forEach((r) => {
+    r.checked = r.value === (h.runtime === "hc" ? "hc" : "herdr");
+  });
   document.querySelectorAll('input[name="cfg-session-mode"]').forEach((r) => {
     r.checked = r.value === h.session_mode;
   });
@@ -1062,10 +1065,13 @@ function renderSettingsModalData() {
 }
 
 function syncSettingsModeRows() {
+  const checkedRt = document.querySelector('input[name="cfg-runtime"]:checked');
+  const isHc = checkedRt && checkedRt.value === "hc";
   const checked = document.querySelector('input[name="cfg-session-mode"]:checked');
   const mode = checked ? checked.value : "isolated";
-  $("cfg-session-name-row").classList.toggle("hidden", mode !== "isolated");
-  $("cfg-shared-container-row").classList.toggle("hidden", mode !== "shared_default");
+  $("cfg-session-mode-block").classList.toggle("hidden", isHc);
+  $("cfg-session-name-row").classList.toggle("hidden", isHc || mode !== "isolated");
+  $("cfg-shared-container-row").classList.toggle("hidden", isHc || mode !== "shared_default");
 }
 
 function renderSettingsBotList() {
@@ -1540,17 +1546,23 @@ function bindEvents() {
   $("btn-settings-add-bot").addEventListener("click", () => {
     $("modal-add-bot").classList.remove("hidden");
   });
+  document.querySelectorAll('input[name="cfg-runtime"]').forEach((r) => {
+    r.addEventListener("change", syncSettingsModeRows);
+  });
   document.querySelectorAll('input[name="cfg-session-mode"]').forEach((r) => {
     r.addEventListener("change", syncSettingsModeRows);
   });
   $("form-session-config").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const checkedRt = document.querySelector('input[name="cfg-runtime"]:checked');
+    const runtime = checkedRt ? checkedRt.value : "herdr";
     const checked = document.querySelector('input[name="cfg-session-mode"]:checked');
     const mode = checked ? checked.value : "isolated";
     try {
       const res = await api("/api/config/session-mode", {
         method: "POST",
         body: JSON.stringify({
+          runtime,
           session_mode: mode,
           session_name: $("cfg-session-name").value.trim() || null,
           shared_container: $("cfg-shared-container").value,
@@ -1560,7 +1572,7 @@ function bindEvents() {
       state.health = res.health;
       await loadConfigAndHealth();
       await loadBotsAndRooms();
-      showToast(`已切换到 ${res.herdr.session_mode} 模式`);
+      showToast(`已切换为 ${res.herdr.runtime} (${res.herdr.session_mode})`);
     } catch (err) {
       showToast(err.message, true);
     }

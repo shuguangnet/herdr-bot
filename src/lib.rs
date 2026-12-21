@@ -1,7 +1,9 @@
 pub mod config;
+pub mod hc;
 pub mod herdr;
 pub mod models;
 pub mod orchestrator;
 pub mod router;
 pub mod server;
 pub mod store;
+pub mod tui;

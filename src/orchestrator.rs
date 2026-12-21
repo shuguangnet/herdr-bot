@@ -11,6 +11,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::config::{AppConfig, HerdrConfig, RuntimeBackend, SessionMode, SharedContainer};
+use crate::hc::HcRuntime;
 use crate::herdr::{
     extract_incremental_reply, HerdrCliRuntime, HerdrRuntime, LiveAgentBinding, MockHerdrRuntime,
     PromptOutcome, RuntimeHealth,
@@ -22,16 +23,44 @@ use crate::models::{
 use crate::router::route_message;
 use crate::store::Store;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HerdrEventCallback {
+    #[serde(default, alias = "type")]
+    pub event: Option<String>,
+    pub pane_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub bot_id: Option<String>,
+    #[serde(alias = "status")]
+    pub agent_status: String,
+    pub terminal_snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HerdrEventOutcome {
+    pub matched_bot_id: Option<String>,
+    pub status: BotStatus,
+    pub approval_id: Option<String>,
+}
+
 pub struct Orchestrator {
     pub store: Arc<Store>,
     pub config: RwLock<AppConfig>,
     pub config_path: Option<PathBuf>,
-    runtime: Arc<dyn HerdrRuntime>,
+    runtime: RwLock<Arc<dyn HerdrRuntime>>,
     events_tx: broadcast::Sender<WsEvent>,
     /// 单 Bot 维度的串行锁，确保同一 Bot 顺序处理、不同 Bot 完全并行
     bot_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// 记录每个 Bot 最近活跃关联的 room_id，便于 blocked 弹窗自动关联聊天窗口
     active_bot_room: StdMutex<HashMap<String, String>>,
+}
+
+fn build_runtime(kind: RuntimeBackend) -> Arc<dyn HerdrRuntime> {
+    match kind {
+        RuntimeBackend::Herdr => Arc::new(HerdrCliRuntime::new()),
+        RuntimeBackend::Hc => Arc::new(HcRuntime::new()),
+        RuntimeBackend::Mock => Arc::new(MockHerdrRuntime::new(220)),
+    }
 }
 
 impl Orchestrator {
@@ -41,24 +70,22 @@ impl Orchestrator {
         config_path: Option<PathBuf>,
         custom_runtime: Option<Arc<dyn HerdrRuntime>>,
     ) -> Arc<Self> {
-        let runtime: Arc<dyn HerdrRuntime> = match custom_runtime {
-            Some(rt) => rt,
-            None => match config.herdr.runtime {
-                RuntimeBackend::Herdr => Arc::new(HerdrCliRuntime::new()),
-                RuntimeBackend::Mock => Arc::new(MockHerdrRuntime::new(220)),
-            },
-        };
+        let runtime: Arc<dyn HerdrRuntime> = custom_runtime.unwrap_or_else(|| build_runtime(config.herdr.runtime));
         let (events_tx, _) = broadcast::channel(512);
 
         Arc::new(Self {
             store,
             config: RwLock::new(config),
             config_path,
-            runtime,
+            runtime: RwLock::new(runtime),
             events_tx,
             bot_locks: StdMutex::new(HashMap::new()),
             active_bot_room: StdMutex::new(HashMap::new()),
         })
+    }
+
+    fn active_runtime(&self) -> Arc<dyn HerdrRuntime> {
+        self.runtime.read().unwrap().clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {
@@ -79,15 +106,33 @@ impl Orchestrator {
 
     pub async fn health(&self) -> RuntimeHealth {
         let cfg = self.herdr_config();
-        self.runtime.health_check(&cfg).await
+        self.active_runtime().health_check(&cfg).await
     }
 
-    /// 运行时切换 Herdr 会话模式（isolated <-> shared_default）并清空旧会话绑定
+    /// 运行时切换 Herdr 会话模式（isolated <-> shared_default）及运行后端（herdr <-> hc）并清空旧会话绑定
     pub async fn switch_session_mode(
         &self,
         session_mode: SessionMode,
         session_name: Option<String>,
         shared_container: Option<SharedContainer>,
+        persist_to_file: bool,
+    ) -> Result<HerdrConfig> {
+        self.switch_runtime_and_session(
+            session_mode,
+            session_name,
+            shared_container,
+            None,
+            persist_to_file,
+        )
+        .await
+    }
+
+    pub async fn switch_runtime_and_session(
+        &self,
+        session_mode: SessionMode,
+        session_name: Option<String>,
+        shared_container: Option<SharedContainer>,
+        runtime_override: Option<RuntimeBackend>,
         persist_to_file: bool,
     ) -> Result<HerdrConfig> {
         let updated_herdr = {
@@ -101,9 +146,16 @@ impl Orchestrator {
             if let Some(container) = shared_container {
                 cfg.herdr.shared_container = container;
             }
+            if let Some(rt) = runtime_override {
+                cfg.herdr.runtime = rt;
+            }
             cfg.validate()?;
             cfg.herdr.clone()
         };
+
+        if let Some(rt_kind) = runtime_override {
+            *self.runtime.write().unwrap() = build_runtime(rt_kind);
+        }
 
         self.store.reset_all_bot_bindings()?;
         for bot in self.store.list_bots()? {
@@ -112,7 +164,7 @@ impl Orchestrator {
 
         if persist_to_file {
             if let Some(ref path) = self.config_path {
-                // 仅增量更新配置文件中的会话模式字段，避免将 CLI/ENV 临时覆盖的 port/data_dir/mock 写脏配置
+                // 仅增量更新配置文件中的会话模式与显式切换的后端字段，避免将 CLI/ENV 临时覆盖的 port/data_dir/mock 写脏配置
                 let mut doc: toml::Value = if path.exists() {
                     let existing = fs::read_to_string(path)
                         .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
@@ -138,6 +190,14 @@ impl Orchestrator {
                             "shared_container".into(),
                             toml::Value::String(updated_herdr.shared_container.as_str().into()),
                         );
+                        if let Some(rt) = runtime_override {
+                            if rt != RuntimeBackend::Mock {
+                                tbl.insert(
+                                    "runtime".into(),
+                                    toml::Value::String(rt.as_str().into()),
+                                );
+                            }
+                        }
                     }
                 }
                 let toml_str = toml::to_string_pretty(&doc)?;
@@ -156,6 +216,100 @@ impl Orchestrator {
         Ok(updated_herdr)
     }
 
+    /// 接收 Herdr 插件 `pane.agent_status_changed` 事件回调：毫秒级同步状态并在 blocked 时立即推送审批弹窗
+    pub async fn handle_herdr_status_event(
+        &self,
+        payload: HerdrEventCallback,
+    ) -> Result<HerdrEventOutcome> {
+        let new_status = BotStatus::parse(&payload.agent_status);
+        let bots = self.store.list_bots()?;
+
+        // 1. 优先通过 bot_id / agent_name / 已绑定的 pane_id 查找 Bot
+        let mut matched = if let Some(ref bid) = payload.bot_id {
+            bots.iter().find(|b| b.id == *bid).cloned()
+        } else {
+            None
+        };
+
+        if matched.is_none() {
+            if let Some(ref aname) = payload.agent_name {
+                matched = bots.iter().find(|b| b.agent_name == *aname).cloned();
+            }
+        }
+
+        if matched.is_none() {
+            if let Some(ref pid) = payload.pane_id {
+                matched = bots
+                    .iter()
+                    .find(|b| b.pane_id.as_deref() == Some(pid.as_str()))
+                    .cloned();
+            }
+        }
+
+        // 2. 若仅带 pane_id 且数据库尚未绑定，尝试向运行时反查该 pane 的 agent_name
+        if matched.is_none() {
+            if let Some(ref pid) = payload.pane_id {
+                let cfg = self.herdr_config();
+                if let Ok(live_agents) = self.active_runtime().list_agents(&cfg).await {
+                    if let Some(live) = live_agents.into_iter().find(|a| a.pane_id == *pid) {
+                        if let Some(ref live_name) = live.name {
+                            matched = bots.iter().find(|b| b.agent_name == *live_name).cloned();
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(bot) = matched else {
+            return Ok(HerdrEventOutcome {
+                matched_bot_id: None,
+                status: new_status,
+                approval_id: None,
+            });
+        };
+
+        let pane_id = payload.pane_id.as_deref().or(bot.pane_id.as_deref());
+        let ws_id = payload
+            .workspace_id
+            .as_deref()
+            .or(bot.workspace_id.as_deref());
+        let updated = self.store.update_bot_binding(
+            &bot.id,
+            pane_id,
+            ws_id,
+            bot.tab_id.as_deref(),
+            new_status,
+        )?;
+        self.broadcast(WsEvent::BotStatus {
+            bot: updated.clone(),
+        });
+
+        let mut approval_id = None;
+        if new_status == BotStatus::Blocked {
+            let apr = self
+                .capture_blocked_approval_with_snapshot(
+                    &updated,
+                    None,
+                    payload.terminal_snapshot.as_deref(),
+                )
+                .await?;
+            approval_id = Some(apr.id);
+        } else if bot.status == BotStatus::Blocked {
+            let resolved = self
+                .store
+                .auto_resolve_pending_for_bot(&bot.id, "Herdr 事件通知终端已离开 blocked")?;
+            for apr in resolved {
+                self.broadcast(WsEvent::ApprovalResolved { approval: apr });
+            }
+        }
+
+        Ok(HerdrEventOutcome {
+            matched_bot_id: Some(updated.id),
+            status: new_status,
+            approval_id,
+        })
+    }
+
     /// 手动启动（或确保在线）某个 Bot
     pub async fn start_bot(self: &Arc<Self>, bot_id: &str) -> Result<BotRecord> {
         let bot = self
@@ -169,7 +323,7 @@ impl Orchestrator {
         self.broadcast(WsEvent::BotStatus { bot: starting });
 
         let cfg = self.herdr_config();
-        match self.runtime.ensure_bot_running(&cfg, &bot, &bot.cwd).await {
+        match self.active_runtime().ensure_bot_running(&cfg, &bot, &bot.cwd).await {
             Ok(binding) => {
                 let updated = self.store.update_bot_binding(
                     bot_id,
@@ -203,7 +357,7 @@ impl Orchestrator {
         let cfg = self.herdr_config();
         let keys = vec!["ctrl+c".to_string()];
         let _ = self
-            .runtime
+            .active_runtime()
             .send_keys(&cfg, &bot.agent_name, bot.pane_id.as_deref(), &keys)
             .await;
         let updated = self.store.update_bot_status(bot_id, BotStatus::Idle)?;
@@ -238,7 +392,7 @@ impl Orchestrator {
         };
 
         // 顺带刷新在线状态
-        if let Ok(Some(live)) = self.runtime.get_agent(&cfg, &bot.agent_name).await {
+        if let Ok(Some(live)) = self.active_runtime().get_agent(&cfg, &bot.agent_name).await {
             if live.status != bot.status || bot.pane_id.as_deref() != Some(live.pane_id.as_str()) {
                 if let Ok(updated) = self.store.update_bot_binding(
                     &bot.id,
@@ -253,7 +407,7 @@ impl Orchestrator {
         }
 
         let (text, truncated, resolved_source) = match self
-            .runtime
+            .active_runtime()
             .read_terminal(
                 &cfg,
                 &bot.agent_name,
@@ -309,11 +463,11 @@ impl Orchestrator {
                 .pane_id
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("Bot '{}' 尚未绑定 pane_id", bot_id))?;
-            self.runtime
+            self.active_runtime()
                 .send_text(&cfg, pane_id, &text_val, press_enter)
                 .await?;
         } else if let Some(keys_val) = keys {
-            self.runtime
+            self.active_runtime()
                 .send_keys(&cfg, &bot.agent_name, bot.pane_id.as_deref(), &keys_val)
                 .await?;
         } else {
@@ -468,7 +622,7 @@ impl Orchestrator {
         let starting_bot = self.store.update_bot_status(&bot.id, BotStatus::Starting)?;
         self.broadcast(WsEvent::BotStatus { bot: starting_bot });
 
-        let binding = match self.runtime.ensure_bot_running(&cfg, &bot, &target_cwd).await {
+        let binding = match self.active_runtime().ensure_bot_running(&cfg, &bot, &target_cwd).await {
             Ok(b) => b,
             Err(err) => {
                 let err_bot = self.store.update_bot_status(&bot.id, BotStatus::Error)?;
@@ -504,7 +658,7 @@ impl Orchestrator {
 
         // 3. 发送前抓取终端快照作为增量 diff 基线
         let before_snapshot = self
-            .runtime
+            .active_runtime()
             .read_terminal(
                 &cfg,
                 &live_bot.agent_name,
@@ -529,7 +683,7 @@ impl Orchestrator {
         });
 
         let outcome = match self
-            .runtime
+            .active_runtime()
             .send_prompt(&cfg, &binding, &prompt, cfg.prompt_timeout_ms)
             .await
         {
@@ -616,7 +770,7 @@ impl Orchestrator {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            if let Ok(Some(live)) = self.runtime.get_agent(cfg, &bot.agent_name).await {
+            if let Ok(Some(live)) = self.active_runtime().get_agent(cfg, &bot.agent_name).await {
                 if live.status != BotStatus::Blocked {
                     let resolved = self
                         .store
@@ -635,7 +789,7 @@ impl Orchestrator {
                         return Ok(live.status);
                     }
                     let settled = self
-                        .runtime
+                        .active_runtime()
                         .wait_settled(cfg, &bot.agent_name, remain)
                         .await
                         .unwrap_or(BotStatus::Idle);
@@ -672,49 +826,46 @@ impl Orchestrator {
             .ok_or_else(|| anyhow::anyhow!("关联 Bot '{}' 不存在", approval.bot_id))?;
         let cfg = self.herdr_config();
 
+        let rt = self.active_runtime();
         let (status, resolution_label) = match action {
             "approve" | "enter" => {
-                self.runtime
-                    .send_keys(
-                        &cfg,
-                        &bot.agent_name,
-                        bot.pane_id.as_deref(),
-                        &["enter".into()],
-                    )
-                    .await?;
+                rt.send_keys(
+                    &cfg,
+                    &bot.agent_name,
+                    bot.pane_id.as_deref(),
+                    &["enter".into()],
+                )
+                .await?;
                 (ApprovalStatus::Resolved, "用户点击确认放行（Enter）".to_string())
             }
             "approve_y" => {
-                self.runtime
-                    .send_keys(
-                        &cfg,
-                        &bot.agent_name,
-                        bot.pane_id.as_deref(),
-                        &["y".into(), "enter".into()],
-                    )
-                    .await?;
+                rt.send_keys(
+                    &cfg,
+                    &bot.agent_name,
+                    bot.pane_id.as_deref(),
+                    &["y".into(), "enter".into()],
+                )
+                .await?;
                 (ApprovalStatus::Resolved, "用户点击确认放行（y + Enter）".to_string())
             }
             "reject" | "esc" => {
-                self.runtime
-                    .send_keys(
-                        &cfg,
-                        &bot.agent_name,
-                        bot.pane_id.as_deref(),
-                        &["esc".into()],
-                    )
-                    .await?;
+                rt.send_keys(
+                    &cfg,
+                    &bot.agent_name,
+                    bot.pane_id.as_deref(),
+                    &["esc".into()],
+                )
+                .await?;
                 (ApprovalStatus::Resolved, "用户拒绝/取消操作（Esc）".to_string())
             }
             "reject_n" => {
-                self.runtime
-                    .send_keys(
-                        &cfg,
-                        &bot.agent_name,
-                        bot.pane_id.as_deref(),
-                        &["n".into(), "enter".into()],
-                    )
-                    .await?;
+                rt.send_keys(
+                    &cfg,
+                    &bot.agent_name,
+                    bot.pane_id.as_deref(),
+                    &["n".into(), "enter".into()],
+                )
+                .await?;
                 (ApprovalStatus::Resolved, "用户拒绝操作（n + Enter）".to_string())
             }
             "custom_keys" => {
@@ -722,8 +873,7 @@ impl Orchestrator {
                 if keys.is_empty() {
                     bail!("custom_keys 不能为空");
                 }
-                self.runtime
-                    .send_keys(&cfg, &bot.agent_name, bot.pane_id.as_deref(), &keys)
+                rt.send_keys(&cfg, &bot.agent_name, bot.pane_id.as_deref(), &keys)
                     .await?;
                 (
                     ApprovalStatus::Resolved,
@@ -737,7 +887,7 @@ impl Orchestrator {
                     .as_deref()
                     .or(approval.pane_id.as_deref())
                     .ok_or_else(|| anyhow::anyhow!("未找到 pane_id"))?;
-                self.runtime.send_text(&cfg, pane_id, &text, true).await?;
+                rt.send_text(&cfg, pane_id, &text, true).await?;
                 (
                     ApprovalStatus::Resolved,
                     format!("用户发送文本并回车：{}", text),
@@ -774,7 +924,7 @@ impl Orchestrator {
         }
 
         // 立即刷新一次 Bot 状态
-        if let Ok(Some(live)) = self.runtime.get_agent(&cfg, &bot.agent_name).await {
+        if let Ok(Some(live)) = self.active_runtime().get_agent(&cfg, &bot.agent_name).await {
             if let Ok(b) = self.store.update_bot_status(&bot.id, live.status) {
                 self.broadcast(WsEvent::BotStatus { bot: b });
             }
@@ -788,13 +938,26 @@ impl Orchestrator {
         bot: &BotRecord,
         room_id_override: Option<&str>,
     ) -> Result<ApprovalRecord> {
-        let cfg = self.herdr_config();
-        let snapshot = self
-            .runtime
-            .read_terminal(&cfg, &bot.agent_name, bot.pane_id.as_deref(), "visible", 80)
+        self.capture_blocked_approval_with_snapshot(bot, room_id_override, None)
             .await
-            .map(|o| o.text)
-            .unwrap_or_else(|_| "（未能读取 visible 终端画面，请展开右侧实时终端查看）".into());
+    }
+
+    async fn capture_blocked_approval_with_snapshot(
+        &self,
+        bot: &BotRecord,
+        room_id_override: Option<&str>,
+        snapshot_override: Option<&str>,
+    ) -> Result<ApprovalRecord> {
+        let cfg = self.herdr_config();
+        let snapshot = match snapshot_override.filter(|s| !s.trim().is_empty()) {
+            Some(s) => s.to_string(),
+            None => self
+                .active_runtime()
+                .read_terminal(&cfg, &bot.agent_name, bot.pane_id.as_deref(), "visible", 80)
+                .await
+                .map(|o| o.text)
+                .unwrap_or_else(|_| "（未能读取 visible 终端画面，请展开右侧实时终端查看）".into()),
+        };
 
         let inferred_room = room_id_override.map(String::from).or_else(|| {
             self.active_bot_room
@@ -857,7 +1020,7 @@ impl Orchestrator {
         }
 
         match self
-            .runtime
+            .active_runtime()
             .read_terminal(
                 cfg,
                 &binding.agent_name,
@@ -928,7 +1091,7 @@ impl Orchestrator {
     }
 
     async fn poll_once(&self, cfg: &HerdrConfig) -> Result<()> {
-        let live_agents = self.runtime.list_agents(cfg).await?;
+        let live_agents = self.active_runtime().list_agents(cfg).await?;
         let live_map: HashMap<String, _> = live_agents
             .into_iter()
             .filter_map(|a| a.name.clone().map(|n| (n, a)))
