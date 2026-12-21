@@ -1,22 +1,26 @@
 [server]
 host = "127.0.0.1"
-port = 3799
-data_dir = "/tmp/hb-live-test"
+port = 3789
+data_dir = ".herder-bot"
 
 [herdr]
 binary = "herdr"
+# 可选: "isolated" (独立 session) | "shared_default" (复用默认 session，新建专用 workspace/tab)
 session_mode = "isolated"
 session_name = "herdr-bot"
 auto_start_server = true
+
+# shared_default 模式下的容器类型: "workspace" | "tab"
 shared_container = "workspace"
 workspace_label = "herdr-bot"
 tab_label = "herdr-bot"
-default_cwd = "/Users/liushuguang/herder_bot"
+
+default_cwd = "."
 start_timeout_ms = 45000
 prompt_timeout_ms = 300000
 poll_interval_ms = 1200
-runtime = "mock"
 
+# 默认角色模板（沿用 herdr-team：lead(agy) / coder(opencode, omp) / reviewer(codex, claude)）
 [[bots]]
 id = "lead"
 display_name = "Lead (AGY)"
