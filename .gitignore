@@ -1,0 +1,9 @@
+/target
+/.herder-bot
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+.DS_Store
+.playwright-mcp/
